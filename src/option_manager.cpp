@@ -51,6 +51,7 @@ enum program_opt {
   opt_anchor_spacing,
   opt_seed_spacing,
   opt_max_edit_rate,
+  opt_early_reject,
   opt_two_pass_index_above,
   opt_spill_dir,
   opt_spill_groups,
@@ -114,6 +115,7 @@ static struct option options[] = {
     {"anchor-spacing", required_argument, nullptr, opt_anchor_spacing},
     {"seed-spacing", required_argument, nullptr, opt_seed_spacing},
     {"max-edit-rate", required_argument, nullptr, opt_max_edit_rate},
+    {"early-reject", required_argument, nullptr, opt_early_reject},
     {"two-pass-index-above", required_argument, nullptr, opt_two_pass_index_above},
     {"spill-dir", required_argument, nullptr, opt_spill_dir},
     {"spill-groups", required_argument, nullptr, opt_spill_groups},
@@ -280,6 +282,13 @@ void Help() {
             "      default: 0.3\n"
             "      reject a correction overlap once its edit distance exceeds this\n"
             "      fraction of its length; 0 aligns every overlap in full\n"
+            "    --early-reject <int>\n"
+            "      default: 1\n"
+            "      with --max-edit-rate, reject an overlap without aligning its\n"
+            "      long stretches with no anchors when 256-bp probes of them find\n"
+            "      unrelated sequence costing more than the cap allows, given the\n"
+            "      exact edits of the rest; overlaps it keeps align the same as\n"
+            "      with 0, which aligns everything up to the cap\n"
             "    --two-pass-index-above <float>\n"
             "      default: 4.29\n"
             "      above this many gigabases of reads, count the minimizers while\n"
@@ -503,6 +512,9 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         break;
       case opt_max_edit_rate:
         param.max_edit_rate = std::atof(optarg);
+        break;
+      case opt_early_reject:
+        param.early_reject = std::atoi(optarg) != 0;
         break;
       case opt_two_pass_index_above:
         param.two_pass_index_bases =

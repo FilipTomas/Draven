@@ -62,6 +62,9 @@ struct Program_Parameters {
   // give up aligning a correction overlap once its edit distance exceeds this
   // fraction of its length (0: no limit)
   double max_edit_rate = 0.3;
+  // with max_edit_rate, reject an overlap before aligning its long unseeded
+  // stretches when probes of them estimate it would exceed the cap anyway
+  bool early_reject = true;
   // above this many bases of reads the minimizer index is built in two
   // passes instead of keeping every read's minimizers (default 2^32)
   std::uint64_t two_pass_index_bases = 1ULL << 32;

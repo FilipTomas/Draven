@@ -251,6 +251,69 @@ inline std::vector<std::pair<std::uint32_t, std::uint32_t>> seed_anchors(
   return forward;
 }
 
+constexpr std::int64_t kUnmatchedProbe = 256;      // lhs bases per probe
+constexpr std::int64_t kUnmatchedStride = 1024;    // one probe per this many
+constexpr std::int64_t kUnmatchedMinPiece = 4096;  // pieces shorter are not probed
+constexpr double kUnmatchedRate = 0.35;            // edits per base
+
+// Estimated edits NW would spend on the parts of a long piece (local (lhs,
+// rhs) positions `from` to `to`, each a path anchor or an overlap corner)
+// where the reads do not match at all, e.g. where an overlap was extended to
+// the read ends past where they stop matching. One 256-base lhs probe per
+// 1024 bases is aligned as an infix of the rhs around where the path should
+// be (as far off as on_anchor_path allows from the piece's anchored ends,
+// wider when it has none). A probe whose best placement costs more than
+// kUnmatchedRate edits per base (unrelated sequence >= 0.44, true sequence at
+// 15% error <= 0.2) is unmatched and stands for its stride at that rate; the
+// others count nothing. Unrelated sequence costs NW ~0.52 per base, so the
+// estimate stays below what NW would find.
+inline std::int64_t unmatched_edits(
+  const std::string &lhs,
+  const std::string &rhs,
+  std::pair<std::uint32_t, std::uint32_t> from, bool from_anchor,
+  std::pair<std::uint32_t, std::uint32_t> to, bool to_anchor) {
+  constexpr std::int64_t C = kUnmatchedProbe;
+  constexpr std::int64_t S = kUnmatchedStride;
+  const std::int64_t dl = static_cast<std::int64_t>(to.first) - from.first;
+  const std::int64_t dr = static_cast<std::int64_t>(to.second) - from.second;
+  const std::int64_t n = dl / S;
+  if (n == 0 || dr <= 0) {
+    return 0;
+  }
+  std::int64_t unmatched = 0;  // edits of the unmatched probes
+  for (std::int64_t j = 0; j < n; ++j) {
+    const std::int64_t x = from.first + j * S + (S - C) / 2;
+    std::int64_t y, dist;  // where x should be in rhs, and how sure
+    if (from_anchor && !to_anchor) {
+      y = from.second + (x - from.first);
+      dist = x - from.first;
+    } else if (to_anchor && !from_anchor) {
+      y = static_cast<std::int64_t>(to.second) - (to.first - x);
+      dist = to.first - x;
+    } else {
+      y = from.second + (x - from.first) * dr / dl;
+      dist = from_anchor ? std::min<std::int64_t>(x - from.first, to.first - x)
+                         : std::max(dl, dr);
+    }
+    const std::int64_t tol = 64 + dist / 8;
+    const std::int64_t lo = std::max<std::int64_t>(from.second, y - tol);
+    const std::int64_t hi = std::min<std::int64_t>(to.second, y + C + tol);
+    std::int64_t d = C / 2;
+    if (hi > lo) {
+      EdlibAlignResult r = edlibAlign(lhs.data() + x, C, rhs.data() + lo, hi - lo,
+          edlibNewAlignConfig(C / 2, EDLIB_MODE_HW, EDLIB_TASK_DISTANCE, nullptr, 0));
+      if (r.status == EDLIB_STATUS_OK && r.editDistance >= 0) {
+        d = r.editDistance;
+      }
+      edlibFreeAlignResult(r);
+    }
+    if (d > kUnmatchedRate * C) {
+      unmatched += d;
+    }
+  }
+  return unmatched * dl / (n * C);
+}
+
 // Global (NW) alignment pinned at exact k-mer anchors: lhs and rhs are aligned
 // piece by piece between consecutive anchors (local (lhs, rhs) k-mer starts,
 // increasing) and the pieces concatenated, so the cost grows with the pieces
@@ -264,7 +327,11 @@ inline std::vector<std::pair<std::uint32_t, std::uint32_t>> seed_anchors(
 // anchors or corners get extra anchors from seed_anchors (counted in
 // `seeded`). Without anchors this is edlib_wrapper. With max_edit_distance
 // >= 0 it gives up (empty cigar) once the pieces' summed edit distance
-// exceeds it: each piece gets the budget the earlier ones left.
+// exceeds it: each piece gets the budget the earlier ones left. With
+// early_reject it also gives up (and sets *rejected_early) when the
+// unmatched_edits estimate of the long pieces, plus the exact edits of the
+// others (aligned first), already exceeds it; otherwise the long pieces are
+// aligned as usual, so an alignment it returns is the same either way.
 inline edlib_align anchored_edlib_wrapper(
   const std::string &lhs,
   const std::string &rhs,
@@ -274,7 +341,9 @@ inline edlib_align anchored_edlib_wrapper(
   std::uint32_t *used = nullptr,
   std::uint32_t *rejected = nullptr,
   std::uint32_t seed_spacing = 0,
-  std::uint32_t *seeded = nullptr) {
+  std::uint32_t *seeded = nullptr,
+  bool early_reject = false,
+  bool *rejected_early = nullptr) {
 
   edlib_align alignment_result;
   alignment_result.cigar = "";
@@ -285,12 +354,12 @@ inline edlib_align anchored_edlib_wrapper(
   std::vector<unsigned char> ops;  // edlib alignment ops of all pieces
   ops.reserve(lhs.size() + lhs.size() / 8);
   std::int64_t edit_distance = 0;
-  std::uint32_t lhs_prev = 0;
-  std::uint32_t rhs_prev = 0;
 
-  auto align_piece = [&](std::uint32_t lhs_to, std::uint32_t rhs_to) -> bool {
-    const std::uint32_t lhs_len = lhs_to - lhs_prev;
-    const std::uint32_t rhs_len = rhs_to - rhs_prev;
+  // appends the ops of the piece from `from` to `to`
+  auto align_piece = [&](std::pair<std::uint32_t, std::uint32_t> from,
+                         std::pair<std::uint32_t, std::uint32_t> to) -> bool {
+    const std::uint32_t lhs_len = to.first - from.first;
+    const std::uint32_t rhs_len = to.second - from.second;
     if (lhs_len == 0 || rhs_len == 0) {  // pure gap
       ops.insert(ops.end(), lhs_len, EDLIB_EDOP_INSERT);
       ops.insert(ops.end(), rhs_len, EDLIB_EDOP_DELETE);
@@ -300,8 +369,8 @@ inline edlib_align anchored_edlib_wrapper(
       }
     } else {
       EdlibAlignResult result = capped_nw_align(
-        lhs.data() + lhs_prev, lhs_len,
-        rhs.data() + rhs_prev, rhs_len,
+        lhs.data() + from.first, lhs_len,
+        rhs.data() + from.second, rhs_len,
         max_edit_distance < 0 ? -1 : max_edit_distance - edit_distance);
       if (result.status != EDLIB_STATUS_OK || result.editDistance < 0) {
         edlibFreeAlignResult(result);
@@ -311,8 +380,6 @@ inline edlib_align anchored_edlib_wrapper(
       edit_distance += result.editDistance;
       edlibFreeAlignResult(result);
     }
-    lhs_prev = lhs_to;
-    rhs_prev = rhs_to;
     return true;
   };
 
@@ -360,13 +427,77 @@ inline edlib_align anchored_edlib_wrapper(
     path.swap(seeded_path);
   }
 
-  for (const auto &a : path) {
-    if (!align_piece(a.first, a.second)) {
+  // piece i runs from piece_from(i) to piece_to(i)
+  auto piece_from = [&](std::size_t i) {
+    return i == 0 ? std::pair<std::uint32_t, std::uint32_t>{0, 0} : path[i - 1];
+  };
+  auto piece_to = [&](std::size_t i) { return i < path.size() ? path[i] : end; };
+  const std::size_t pieces = path.size() + 1;
+
+  std::vector<std::int64_t> unmatched;  // per piece, if any is probed
+  std::int64_t unmatched_total = 0;
+  if (early_reject && max_edit_distance >= 0) {
+    // probes only pay off where the long pieces could exceed the budget at
+    // about half of it from the others (an estimate is <= 0.5 per base)
+    std::int64_t long_bases = 0;
+    for (std::size_t i = 0; i < pieces; ++i) {
+      const auto from = piece_from(i), to = piece_to(i);
+      if (std::min(to.first - from.first, to.second - from.second) >=
+          kUnmatchedMinPiece) {
+        long_bases += to.first - from.first;
+      }
+    }
+    if (long_bases > max_edit_distance) {
+      unmatched.assign(pieces, 0);
+      for (std::size_t i = 0; i < pieces; ++i) {
+        const auto from = piece_from(i), to = piece_to(i);
+        if (std::min(to.first - from.first, to.second - from.second) >=
+            kUnmatchedMinPiece) {
+          unmatched[i] = unmatched_edits(lhs, rhs, from, i > 0, to,
+                                         i < path.size());
+          unmatched_total += unmatched[i];
+        }
+      }
+    }
+    if (unmatched_total > max_edit_distance) {
+      if (rejected_early) *rejected_early = true;
       return alignment_result;
     }
   }
-  if (!align_piece(lhs.size(), rhs.size())) {
-    return alignment_result;
+
+  if (unmatched_total == 0) {
+    for (std::size_t i = 0; i < pieces; ++i) {
+      if (!align_piece(piece_from(i), piece_to(i))) {
+        return alignment_result;
+      }
+    }
+  } else {
+    // pieces with unmatched parts last: each piece aligns the same in any
+    // order once the total fits the budget (edlib's path depends only on
+    // the edit distance), and the others' exact edits plus the estimate may
+    // already show it will not
+    std::vector<std::pair<std::size_t, std::size_t>> span(pieces);  // in ops
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass == 1 && edit_distance + unmatched_total > max_edit_distance) {
+        if (rejected_early) *rejected_early = true;
+        return alignment_result;
+      }
+      for (std::size_t i = 0; i < pieces; ++i) {
+        if ((unmatched[i] > 0) != (pass == 1)) continue;
+        span[i].first = ops.size();
+        if (!align_piece(piece_from(i), piece_to(i))) {
+          return alignment_result;
+        }
+        span[i].second = ops.size() - span[i].first;
+      }
+    }
+    std::vector<unsigned char> ordered;
+    ordered.reserve(ops.size());
+    for (const auto &s : span) {
+      ordered.insert(ordered.end(), ops.begin() + s.first,
+                     ops.begin() + s.first + s.second);
+    }
+    ops.swap(ordered);
   }
   if (used) *used = chain_anchors;
   if (rejected) *rejected = anchors.size() - chain_anchors;
