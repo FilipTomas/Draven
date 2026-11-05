@@ -2293,6 +2293,60 @@ KmerPositions& ThreadKmerPositions() {
 
 }  // namespace
 
+// Diploid and haploid peaks of the k-mer count histogram (k-mer counts, not
+// base coverage), or zeros if the histogram has no peak.
+struct CoveragePeaks {
+  float diploid = 0;
+  float haploid = 0;
+};
+
+static CoveragePeaks EstimateCoveragePeaks(const ram::KmerCounter &counter) {
+  constexpr std::uint32_t kMax = 1000;  // bin kMax holds every larger count
+  const std::vector<std::uint64_t> hist = counter.Histogram(kMax);
+
+  // error k-mers' counts fall from 2: the peaks are past their minimum
+  std::uint32_t low = 2;
+  while (low + 1 < kMax && hist[low + 1] <= hist[low]) {
+    ++low;
+  }
+  // the highest bin in [from, to], or 0 if the range is empty
+  auto argmax = [&](std::uint32_t from, std::uint32_t to) -> std::uint32_t {
+    to = std::min(to, kMax - 1);
+    std::uint32_t best = 0;
+    for (std::uint32_t c = from; c <= to; ++c) {
+      if (best == 0 || hist[c] > hist[best]) {
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  const std::uint32_t peak = argmax(low, kMax - 1);
+  if (peak == 0 || hist[peak] == 0) {
+    return {};
+  }
+  // A peak at about twice the highest one, rising again past the highest
+  // one's tail and at least a quarter as high, means the highest is the
+  // haploid peak (a very heterozygous sample). Otherwise the highest is the
+  // diploid peak, with the haploid one at about half of it.
+  const auto from_double = static_cast<std::uint32_t>(std::ceil(1.7 * peak));
+  const auto to_double = static_cast<std::uint32_t>(2.3 * peak);
+  const std::uint32_t twice = argmax(from_double, to_double);
+  if (twice > from_double && twice < std::min(to_double, kMax - 1) &&
+      4 * hist[twice] >= hist[peak]) {
+    return {static_cast<float>(twice), static_cast<float>(peak)};
+  }
+  // the haploid peak's own maximum if it has one, else half the diploid peak
+  const auto from_half = std::max(
+      low + 1, static_cast<std::uint32_t>(std::ceil(0.4 * peak)));
+  const auto to_half = static_cast<std::uint32_t>(0.6 * peak);
+  const std::uint32_t half = argmax(from_half, to_half);
+  if (half > from_half && half < to_half) {
+    return {static_cast<float>(peak), static_cast<float>(half)};
+  }
+  return {static_cast<float>(peak), peak / 2.0f};
+}
+
 void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
                                      std::vector<std::vector<extended_overlap>> &extended_overlaps,
                                      biosoup::Timer &timer,
@@ -2326,6 +2380,11 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   at::set_num_threads(1);
   at::set_num_interop_threads(1);
   std::vector<std::vector<float>> all_features {};
+
+  // The CNN's global inputs, the sample's diploid and haploid coverage. Set
+  // below from the k-mer count histogram when there is an internal counter.
+  float cnn_diploid_coverage = 50.0f;
+  float cnn_haploid_coverage = 25.0f;
 
   // Set below: sketching also builds each read's minimizers (fused path).
   // They are kept for the index and mapping, or, for a two-pass index, only
@@ -2393,8 +2452,8 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
       return;
     }
 
-    const float g0 = 50.0f;
-    const float g1 = 25.0f;
+    const float g0 = cnn_diploid_coverage;
+    const float g1 = cnn_haploid_coverage;
 
     torch::InferenceMode guard;
 
@@ -3024,6 +3083,25 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     std::cerr << "[raven::] alignment anchors: minimizers with > "
               << max_occurrence << " occurrences left out (coverage peak "
               << peak << ") " << std::fixed << peak_timer.Stop() << "s" << std::endl;
+  }
+
+  {
+    const ram::KmerCounter *counter =
+        internal_counter_ ? internal_counter_.get() : internal_counter.get();
+    biosoup::Timer peak_timer{};
+    peak_timer.Start();
+    const CoveragePeaks peaks =
+        counter ? EstimateCoveragePeaks(*counter) : CoveragePeaks{};
+    if (peaks.diploid > 0) {
+      cnn_diploid_coverage = peaks.diploid;
+      cnn_haploid_coverage = peaks.haploid;
+    }
+    std::cerr << "[raven::] CNN coverage inputs: diploid " << std::defaultfloat
+              << cnn_diploid_coverage
+              << ", haploid " << cnn_haploid_coverage
+              << (peaks.diploid > 0 ? " (k-mer histogram peaks) "
+                                    : " (defaults, no k-mer histogram) ")
+              << std::fixed << peak_timer.Stop() << "s" << std::endl;
   }
 
   // One minimizer index over all reads, and every read mapped against it once
