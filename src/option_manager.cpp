@@ -49,6 +49,7 @@ enum program_opt {
   opt_rf_any_overlap,
   opt_dump_rf_scores,
   opt_anchor_spacing,
+  opt_seed_spacing,
   opt_max_edit_rate,
   opt_two_pass_index_above,
   opt_spill_dir,
@@ -111,6 +112,7 @@ static struct option options[] = {
     {"rf-any-overlap", no_argument, nullptr, opt_rf_any_overlap},
     {"dump-rf-scores", no_argument, nullptr, opt_dump_rf_scores},
     {"anchor-spacing", required_argument, nullptr, opt_anchor_spacing},
+    {"seed-spacing", required_argument, nullptr, opt_seed_spacing},
     {"max-edit-rate", required_argument, nullptr, opt_max_edit_rate},
     {"two-pass-index-above", required_argument, nullptr, opt_two_pass_index_above},
     {"spill-dir", required_argument, nullptr, opt_spill_dir},
@@ -269,6 +271,11 @@ void Help() {
             "      align correction overlaps piecewise between minimizer anchors\n"
             "      kept about this many bp apart; 0 aligns each overlap globally\n"
             "      in one piece\n"
+            "    --seed-spacing <int>\n"
+            "      default: 500\n"
+            "      where minimizer anchors are at least twice this far apart (e.g.\n"
+            "      the overlap ends) add exact 15-mer match anchors about this many\n"
+            "      bp apart; 0 adds none\n"
             "    --max-edit-rate <float>\n"
             "      default: 0.3\n"
             "      reject a correction overlap once its edit distance exceeds this\n"
@@ -490,6 +497,9 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         break;
       case opt_anchor_spacing:
         param.anchor_spacing = std::atoi(optarg);
+        break;
+      case opt_seed_spacing:
+        param.seed_spacing = std::atoi(optarg);
         break;
       case opt_max_edit_rate:
         param.max_edit_rate = std::atof(optarg);

@@ -79,6 +79,178 @@ edlib_align edlib_wrapper(
   }
 }
 
+// Whether the alignment path can go from `from` to `to` (local (lhs, rhs)
+// positions) with no more diagonal shift than indel drift explains.
+inline bool on_anchor_path(std::pair<std::uint32_t, std::uint32_t> from,
+                           std::pair<std::uint32_t, std::uint32_t> to) {
+  const std::int64_t dl = static_cast<std::int64_t>(to.first) - from.first;
+  const std::int64_t dr = static_cast<std::int64_t>(to.second) - from.second;
+  return std::abs(dl - dr) <= 32 + std::max(dl, dr) / 8;
+}
+
+// 2-bit packed k-mer (k <= 16) of s at pos, or false if it holds a base other
+// than ACGT.
+inline bool seed_kmer(const std::string &s, std::uint32_t pos, std::uint32_t k,
+                      std::uint32_t *code) {
+  std::uint32_t c = 0;
+  for (std::uint32_t i = 0; i < k; ++i) {
+    std::uint32_t b;
+    switch (s[pos + i]) {
+      case 'A': b = 0; break;
+      case 'C': b = 1; break;
+      case 'G': b = 2; break;
+      case 'T': b = 3; break;
+      default: return false;
+    }
+    c = (c << 2) | b;
+  }
+  *code = c;
+  return true;
+}
+
+constexpr std::uint32_t kSeedK = 15;
+
+// Extra anchors for a long stretch of the path between `from` and `to`
+// (increasing local (lhs, rhs) positions, each a chain anchor or an overlap
+// corner). Walking away from a chain anchor, about every `spacing` bases it
+// takes an lhs k-mer that occurs exactly once in rhs near the current
+// diagonal, confirmed by a second one on the same diagonal a few bases on.
+// The match may be off the diagonal by what indel drift explains since the
+// last anchor, no more: a walk that finds none within 4 * spacing stops there
+// (a repeat, or a structural difference between the reads) and leaves the
+// rest to NW, because a wider search latches onto another repeat copy. A
+// stretch between two chain anchors is walked from both. A corner is only
+// where the diagonal was extended to the read ends, so the path may reach it
+// off by the drift (a terminal gap, trimmed later), and anchors walked from a
+// chain anchor are kept however far the corner is off. A corner starts a walk
+// only when the overlap has no chain anchor, with a wider window, and its
+// anchors must then also fit the other corner. Returns the anchors in
+// increasing order.
+inline std::vector<std::pair<std::uint32_t, std::uint32_t>> seed_anchors(
+  const std::string &lhs,
+  const std::string &rhs,
+  std::pair<std::uint32_t, std::uint32_t> from, bool from_anchor,
+  std::pair<std::uint32_t, std::uint32_t> to, bool to_anchor,
+  std::uint32_t spacing) {
+  using Seeds = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+  constexpr std::uint32_t k = kSeedK;
+  constexpr std::int64_t kProbes = 8;      // lhs k-mers tried per step
+  constexpr std::int64_t kProbeStep = 8;   // bases between them
+  Seeds forward, backward;
+  if (to.first < from.first + spacing + 2 * k ||
+      to.second < from.second + spacing + 2 * k) {
+    return forward;
+  }
+  const std::int64_t margin = spacing / 2;  // from the end a walk heads to
+  const std::int64_t max_gap = 4 * static_cast<std::int64_t>(spacing);
+  std::vector<std::uint32_t> window;  // rhs k-mers, ~0U if not ACGT
+
+  // From (pl, pr) in direction dir, with k-mer starts in [x_lo, x_hi] and
+  // [y_lo, y_hi], appending to `out` in walk order.
+  auto walk = [&](std::int64_t pl, std::int64_t pr, bool reliable,
+                  std::int64_t dir, std::int64_t x_lo, std::int64_t x_hi,
+                  std::int64_t y_lo, std::int64_t y_hi, Seeds *out) {
+    for (std::int64_t off = spacing; off <= max_gap;) {
+      const std::int64_t x0 = pl + dir * off;
+      if (x0 < x_lo || x0 > x_hi) {
+        break;
+      }
+      // probes x0, x0 + 8, ... away from the current anchor: a match must be
+      // within tol of the current diagonal and the only one within span
+      std::int64_t xs[kProbes], acc_lo[kProbes], acc_hi[kProbes];
+      std::int64_t uni_lo[kProbes], uni_hi[kProbes];
+      std::int64_t n = 0, w_lo = y_hi + 1, w_hi = y_lo - 1;
+      for (std::int64_t j = 0; j < kProbes; ++j) {
+        const std::int64_t x = x0 + dir * j * kProbeStep;
+        if (x < x_lo || x > x_hi) break;
+        const std::int64_t dist = std::abs(x - pl);
+        const std::int64_t tol = (reliable ? 16 : 48) + dist / 64;
+        const std::int64_t span = std::max<std::int64_t>(2 * tol, 100);
+        const std::int64_t y = pr + (x - pl);
+        xs[n] = x;
+        acc_lo[n] = std::max(y_lo, y - tol);
+        acc_hi[n] = std::min(y_hi, y + tol);
+        uni_lo[n] = std::max(y_lo, y - span);
+        uni_hi[n] = std::min(y_hi, y + span);
+        if (acc_lo[n] <= acc_hi[n]) {
+          w_lo = std::min(w_lo, uni_lo[n]);
+          w_hi = std::max(w_hi, uni_hi[n]);
+        }
+        ++n;
+      }
+      std::int64_t cand_x[kProbes], cand_y[kProbes];
+      std::int64_t n_cand = 0;
+      if (w_lo <= w_hi) {
+        window.resize(w_hi - w_lo + 1);
+        for (std::int64_t y = w_lo; y <= w_hi; ++y) {
+          std::uint32_t code;
+          window[y - w_lo] = seed_kmer(rhs, y, k, &code) ? code : ~0U;
+        }
+        for (std::int64_t j = 0; j < n; ++j) {
+          std::uint32_t code;
+          if (acc_lo[j] > acc_hi[j] || !seed_kmer(lhs, xs[j], k, &code)) continue;
+          std::int64_t hit = -1, hits = 0;
+          for (std::int64_t y = uni_lo[j]; y <= uni_hi[j]; ++y) {
+            if (window[y - w_lo] == code) {
+              hit = y;
+              ++hits;
+            }
+          }
+          if (hits == 1 && acc_lo[j] <= hit && hit <= acc_hi[j]) {
+            cand_x[n_cand] = xs[j];
+            cand_y[n_cand] = hit;
+            ++n_cand;
+          }
+        }
+      }
+      // the first candidate (nearest the current anchor) that a later one
+      // confirms on the same diagonal
+      std::int64_t pick = -1;
+      for (std::int64_t a = 0; a < n_cand && pick < 0; ++a) {
+        for (std::int64_t b = a + 1; b < n_cand; ++b) {
+          if (std::abs((cand_y[b] - cand_x[b]) - (cand_y[a] - cand_x[a])) <= 2) {
+            pick = a;
+            break;
+          }
+        }
+      }
+      if (pick < 0) {
+        off += kProbes * kProbeStep;  // try a bit further on
+        continue;
+      }
+      pl = cand_x[pick];
+      pr = cand_y[pick];
+      reliable = true;
+      out->emplace_back(pl, pr);
+      off = spacing;
+    }
+  };
+
+  const std::int64_t x_min = from.first + 1, x_max = to.first - k;
+  const std::int64_t y_min = from.second + 1, y_max = to.second - k;
+  if (from_anchor || !to_anchor) {
+    walk(from.first, from.second, from_anchor, 1, x_min, x_max - margin,
+         y_min, y_max, &forward);
+  }
+  if (to_anchor) {
+    // not back past the forward walk's last anchor
+    const std::int64_t x_lo =
+        (forward.empty() ? from.first : forward.back().first) + margin;
+    const std::int64_t y_lo =
+        forward.empty() ? y_min : forward.back().second + 1;
+    walk(to.first, to.second, true, -1, x_lo, x_max, y_lo, y_max, &backward);
+    std::reverse(backward.begin(), backward.end());
+  }
+  if (!from_anchor && !to_anchor) {
+    // started at a corner: the anchors must also fit the other one
+    while (!forward.empty() && !on_anchor_path(forward.back(), to)) {
+      forward.pop_back();
+    }
+  }
+  forward.insert(forward.end(), backward.begin(), backward.end());
+  return forward;
+}
+
 // Global (NW) alignment pinned at exact k-mer anchors: lhs and rhs are aligned
 // piece by piece between consecutive anchors (local (lhs, rhs) k-mer starts,
 // increasing) and the pieces concatenated, so the cost grows with the pieces
@@ -87,10 +259,12 @@ edlib_align edlib_wrapper(
 // with no more diagonal shift than indel drift explains; an anchor far off
 // that path (e.g. from another repeat copy) would force a detour full NW does
 // not take. Anchors that are out of order, out of range, not an exact k-mer
-// match or off the path are skipped and counted in `rejected`. Without usable
-// anchors this is edlib_wrapper. With max_edit_distance >= 0 it gives up
-// (empty cigar) once the pieces' summed edit distance exceeds it: each piece
-// gets the budget the earlier ones left.
+// match or off the path are skipped and counted in `rejected`. With
+// seed_spacing > 0, stretches of at least twice it between consecutive
+// anchors or corners get extra anchors from seed_anchors (counted in
+// `seeded`). Without anchors this is edlib_wrapper. With max_edit_distance
+// >= 0 it gives up (empty cigar) once the pieces' summed edit distance
+// exceeds it: each piece gets the budget the earlier ones left.
 inline edlib_align anchored_edlib_wrapper(
   const std::string &lhs,
   const std::string &rhs,
@@ -98,7 +272,9 @@ inline edlib_align anchored_edlib_wrapper(
   std::uint32_t k,
   std::int64_t max_edit_distance = -1,
   std::uint32_t *used = nullptr,
-  std::uint32_t *rejected = nullptr) {
+  std::uint32_t *rejected = nullptr,
+  std::uint32_t seed_spacing = 0,
+  std::uint32_t *seeded = nullptr) {
 
   edlib_align alignment_result;
   alignment_result.cigar = "";
@@ -140,21 +316,13 @@ inline edlib_align anchored_edlib_wrapper(
     return true;
   };
 
-  // largest diagonal shift plausible from indel drift between two path points
-  auto on_path = [](std::pair<std::uint32_t, std::uint32_t> from,
-                    std::pair<std::uint32_t, std::uint32_t> to) -> bool {
-    const std::int64_t dl = static_cast<std::int64_t>(to.first) - from.first;
-    const std::int64_t dr = static_cast<std::int64_t>(to.second) - from.second;
-    return std::abs(dl - dr) <= 32 + std::max(dl, dr) / 8;
-  };
-
   std::vector<std::pair<std::uint32_t, std::uint32_t>> path;
   path.reserve(anchors.size());
   std::pair<std::uint32_t, std::uint32_t> prev{0, 0};
   for (const auto &a : anchors) {
     if (a.first < prev.first || a.second < prev.second ||
         a.first + k > lhs.size() || a.second + k > rhs.size() ||
-        !on_path(prev, a) ||
+        !on_anchor_path(prev, a) ||
         lhs.compare(a.first, k, rhs, a.second, k) != 0) {
       continue;
     }
@@ -162,8 +330,34 @@ inline edlib_align anchored_edlib_wrapper(
     prev = a;
   }
   const std::pair<std::uint32_t, std::uint32_t> end{lhs.size(), rhs.size()};
-  while (!path.empty() && !on_path(path.back(), end)) {
+  while (!path.empty() && !on_anchor_path(path.back(), end)) {
     path.pop_back();
+  }
+  const std::uint32_t chain_anchors = path.size();
+
+  if (seed_spacing > 0) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> seeded_path;
+    seeded_path.reserve(path.size() + lhs.size() / seed_spacing);
+    std::pair<std::uint32_t, std::uint32_t> from{0, 0};
+    bool from_anchor = false;
+    for (std::size_t i = 0; i <= path.size(); ++i) {
+      const bool to_anchor = i < path.size();
+      const auto to = to_anchor ? path[i] : end;
+      if (std::min(to.first - from.first, to.second - from.second) >=
+          2 * seed_spacing) {
+        for (const auto &s : seed_anchors(lhs, rhs, from, from_anchor, to,
+                                          to_anchor, seed_spacing)) {
+          seeded_path.push_back(s);
+        }
+      }
+      if (to_anchor) {
+        seeded_path.push_back(to);
+      }
+      from = to;
+      from_anchor = true;
+    }
+    if (seeded) *seeded = seeded_path.size() - path.size();
+    path.swap(seeded_path);
   }
 
   for (const auto &a : path) {
@@ -174,8 +368,8 @@ inline edlib_align anchored_edlib_wrapper(
   if (!align_piece(lhs.size(), rhs.size())) {
     return alignment_result;
   }
-  if (used) *used = path.size();
-  if (rejected) *rejected = anchors.size() - path.size();
+  if (used) *used = chain_anchors;
+  if (rejected) *rejected = anchors.size() - chain_anchors;
 
   char *cigar = edlibAlignmentToCigar(ops.data(), ops.size(), EDLIB_CIGAR_STANDARD);
   alignment_result.cigar = cigar;

@@ -718,7 +718,8 @@ void Graph_Constructor::ConstructCorrectionOverlaps(std::vector<std::unique_ptr<
         }
         auto align_group = [&, first, last]() -> void {
           AlignCorrectionOverlaps(sequences, extended_overlaps, param.kmer_len,
-                                  param.max_edit_rate, write_pile, first, last);
+                                  param.max_edit_rate, param.seed_spacing,
+                                  write_pile, first, last);
         };
         if (num_groups == 1) {
           align_group();
@@ -1192,7 +1193,7 @@ void Graph_Constructor::LoadOverlapsAndAlign(
       << std::endl;
 
   AlignCorrectionOverlaps(sequences, extended_overlaps, param.kmer_len,
-                          param.max_edit_rate, pile_aligned);
+                          param.max_edit_rate, param.seed_spacing, pile_aligned);
 }
 
 void Graph_Constructor::AlignCorrectionOverlaps(
@@ -1200,6 +1201,7 @@ void Graph_Constructor::AlignCorrectionOverlaps(
     std::vector<std::vector<extended_overlap>> &extended_overlaps,
     std::uint32_t kmer_len,
     double max_edit_rate,
+    std::uint32_t seed_spacing,
     const std::function<void(std::uint32_t)> &pile_aligned,
     std::uint32_t first,
     std::uint32_t last) {
@@ -1589,6 +1591,7 @@ void Graph_Constructor::AlignCorrectionOverlaps(
   std::atomic<std::uint64_t> anchored_overlaps{0};
   std::atomic<std::uint64_t> anchors_used{0};
   std::atomic<std::uint64_t> anchors_rejected{0};
+  std::atomic<std::uint64_t> seed_anchors_added{0};
   std::atomic<std::uint64_t> over_edit_cap{0};
   std::atomic<std::uint64_t> aligned{0};
   std::atomic<std::uint64_t> rejected{0};
@@ -1670,13 +1673,30 @@ void Graph_Constructor::AlignCorrectionOverlaps(
                   max_edit_rate * std::max(lhs.size(), rhs.size())) :
               -1;
 
-      if (overlap.anchors.empty()) {
+      if (overlap.anchors.empty() && seed_spacing == 0) {
 
         overlap.edlib_alignment =
             edlib_wrapper(
                 lhs,
                 rhs,
                 max_edit_distance);
+
+      } else if (overlap.anchors.empty()) {
+
+        // no chain anchors: one stretch between the corners, seeded
+        std::uint32_t seeded = 0;
+        overlap.edlib_alignment =
+            anchored_edlib_wrapper(
+                lhs,
+                rhs,
+                {},
+                kmer_len,
+                max_edit_distance,
+                nullptr,
+                nullptr,
+                seed_spacing,
+                &seeded);
+        seed_anchors_added += seeded;
 
       } else {
 
@@ -1699,6 +1719,7 @@ void Graph_Constructor::AlignCorrectionOverlaps(
 
         std::uint32_t used = 0;
         std::uint32_t rejected = 0;
+        std::uint32_t seeded = 0;
         overlap.edlib_alignment =
             anchored_edlib_wrapper(
                 lhs,
@@ -1707,11 +1728,14 @@ void Graph_Constructor::AlignCorrectionOverlaps(
                 kmer_len,
                 max_edit_distance,
                 &used,
-                &rejected);
+                &rejected,
+                seed_spacing,
+                &seeded);
 
         anchored_overlaps += 1;
         anchors_used += used;
         anchors_rejected += rejected + (overlap.anchors.size() - local.size());
+        seed_anchors_added += seeded;
 
         std::vector<std::pair<std::uint32_t, std::uint32_t>>().swap(
             overlap.anchors);
@@ -1823,7 +1847,8 @@ void Graph_Constructor::AlignCorrectionOverlaps(
       << " (" << over_edit_cap << " above --max-edit-rate " << max_edit_rate << ")"
       << "; " << anchored_overlaps << " aligned between "
       << anchors_used << " anchors ("
-      << anchors_rejected << " anchors unusable) "
+      << anchors_rejected << " anchors unusable), "
+      << seed_anchors_added << " seed anchors added "
       << std::fixed << timer.Stop() << "s"
       << std::endl;
 }

@@ -110,6 +110,7 @@ private:
                                std::vector<std::vector<extended_overlap>> &extended_overlaps,
                                std::uint32_t kmer_len,
                                double max_edit_rate,
+                               std::uint32_t seed_spacing,
                                const std::function<void(std::uint32_t)> &pile_aligned = nullptr,
                                std::uint32_t first = 0,
                                std::uint32_t last = static_cast<std::uint32_t>(-1));

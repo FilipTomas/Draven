@@ -56,6 +56,9 @@ struct Program_Parameters {
   // keep ram's chain anchors ~this many bp apart and align correction
   // overlaps piecewise between them (0: one global alignment per overlap)
   std::uint32_t anchor_spacing = 500;
+  // add exact 15-mer match anchors about this many bp apart where chain
+  // anchors are at least twice it apart, e.g. the overlap ends (0: none)
+  std::uint32_t seed_spacing = 500;
   // give up aligning a correction overlap once its edit distance exceeds this
   // fraction of its length (0: no limit)
   double max_edit_rate = 0.3;
