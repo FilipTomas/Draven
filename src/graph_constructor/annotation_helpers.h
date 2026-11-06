@@ -3,6 +3,7 @@
 #define RAVEN_SRC_GRAPH_CONSTRUCTOR_ANNOTATION_HELPERS_H_
 
 #include <fstream>
+#include <limits>
 #include "../graph.hpp"
 #include "overlap_helpers.h"
 #include "edlib.h"
@@ -266,12 +267,16 @@ constexpr double kUnmatchedRate = 0.35;            // edits per base
 // kUnmatchedRate edits per base (unrelated sequence >= 0.44, true sequence at
 // 15% error <= 0.2) is unmatched and stands for its stride at that rate; the
 // others count nothing. Unrelated sequence costs NW ~0.52 per base, so the
-// estimate stays below what NW would find.
+// estimate stays below what NW would find. The estimate only grows with each
+// probe, so once it exceeds stop_above that partial value is returned (the
+// caller only needs to know it is over its budget); a piece ending at a read
+// end is probed from that end, where the reads usually stop matching.
 inline std::int64_t unmatched_edits(
   const std::string &lhs,
   const std::string &rhs,
   std::pair<std::uint32_t, std::uint32_t> from, bool from_anchor,
-  std::pair<std::uint32_t, std::uint32_t> to, bool to_anchor) {
+  std::pair<std::uint32_t, std::uint32_t> to, bool to_anchor,
+  std::int64_t stop_above = std::numeric_limits<std::int64_t>::max()) {
   constexpr std::int64_t C = kUnmatchedProbe;
   constexpr std::int64_t S = kUnmatchedStride;
   const std::int64_t dl = static_cast<std::int64_t>(to.first) - from.first;
@@ -281,7 +286,9 @@ inline std::int64_t unmatched_edits(
     return 0;
   }
   std::int64_t unmatched = 0;  // edits of the unmatched probes
-  for (std::int64_t j = 0; j < n; ++j) {
+  const bool from_end = from_anchor && !to_anchor;
+  for (std::int64_t i = 0; i < n; ++i) {
+    const std::int64_t j = from_end ? n - 1 - i : i;
     const std::int64_t x = from.first + j * S + (S - C) / 2;
     std::int64_t y, dist;  // where x should be in rhs, and how sure
     if (from_anchor && !to_anchor) {
@@ -309,6 +316,9 @@ inline std::int64_t unmatched_edits(
     }
     if (d > kUnmatchedRate * C) {
       unmatched += d;
+      if (unmatched * dl / (n * C) > stop_above) {
+        break;
+      }
     }
   }
   return unmatched * dl / (n * C);
@@ -454,8 +464,12 @@ inline edlib_align anchored_edlib_wrapper(
         if (std::min(to.first - from.first, to.second - from.second) >=
             kUnmatchedMinPiece) {
           unmatched[i] = unmatched_edits(lhs, rhs, from, i > 0, to,
-                                         i < path.size());
+                                         i < path.size(),
+                                         max_edit_distance - unmatched_total);
           unmatched_total += unmatched[i];
+          if (unmatched_total > max_edit_distance) {
+            break;  // over the budget whatever the other pieces hold
+          }
         }
       }
     }
