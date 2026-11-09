@@ -2419,7 +2419,8 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   std::vector<std::vector<float>> all_features {};
 
   // The CNN's global inputs, the sample's diploid and haploid coverage. Set
-  // below from the k-mer count histogram when there is an internal counter.
+  // below from --coverage if given, else from the k-mer count histogram when
+  // there is an internal counter.
   float cnn_diploid_coverage = 50.0f;
   float cnn_haploid_coverage = 25.0f;
 
@@ -3129,15 +3130,27 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     peak_timer.Start();
     const CoveragePeaks peaks =
         counter ? EstimateCoveragePeaks(*counter) : CoveragePeaks{};
-    if (peaks.diploid > 0) {
+    std::ostringstream source;
+    source << std::defaultfloat;
+    if (param.coverage_set) {
+      cnn_diploid_coverage = static_cast<float>(param.coverage);
+      cnn_haploid_coverage = param.coverage / 2.0f;
+      source << "--coverage";
+      if (peaks.diploid > 0) {
+        source << "; k-mer histogram peaks " << peaks.diploid << ", "
+               << peaks.haploid;
+      }
+    } else if (peaks.diploid > 0) {
       cnn_diploid_coverage = peaks.diploid;
       cnn_haploid_coverage = peaks.haploid;
+      source << "k-mer histogram peaks";
+    } else {
+      source << "defaults, no k-mer histogram";
     }
     std::cerr << "[raven::] CNN coverage inputs: diploid " << std::defaultfloat
               << cnn_diploid_coverage
               << ", haploid " << cnn_haploid_coverage
-              << (peaks.diploid > 0 ? " (k-mer histogram peaks) "
-                                    : " (defaults, no k-mer histogram) ")
+              << " (" << source.str() << ") "
               << std::fixed << peak_timer.Stop() << "s" << std::endl;
   }
 

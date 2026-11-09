@@ -18,7 +18,8 @@ struct Program_Parameters {
   std::uint16_t gap_size = 500;
   double fraction = 1; // fraction of sequences to use for kmer counting
   double freq = 1000;
-  std::uint32_t coverage = 50;
+  std::uint32_t coverage = 50;  // diploid (both haplotypes)
+  bool coverage_set = false;  // --coverage given: also the CNN's inputs
   bool hpc = false;
   bool minimizers = false;
   bool no_fuse = false;  // force the un-fused 3-pass FastK path (benchmarking)

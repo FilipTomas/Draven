@@ -210,8 +210,11 @@ void Help() {
             "      default: 0.2\n"
             "      fraction of sequences to use for kmer counting\n"
             "    --coverage <int>\n"
-            "      default: 25\n"
-            "      haploid sequencing coverage\n"
+            "      default: 50\n"
+            "      diploid sequencing coverage (both haplotypes). Given\n"
+            "      explicitly, it also sets the CNN's coverage inputs (diploid\n"
+            "      this, haploid half of it); otherwise those come from the\n"
+            "      k-mer histogram peaks\n"
             "    --no-fuse\n"
             "      default: false\n"
             "      use the un-fused 3-pass FastK path (sketch, index, map done\n"
@@ -461,6 +464,7 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         break;
       case opt_coverage:
         param.coverage = std::atoi(optarg);
+        param.coverage_set = true;
         break;
       case opt_minimizers:
         param.minimizers = true;
