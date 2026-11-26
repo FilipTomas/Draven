@@ -31,3 +31,4 @@ test_build/CTestTestfile.cmake
 *.fa.gz
 *.fastq.gz
 *.fq.gz
+__pycache__/
