@@ -56,8 +56,10 @@ namespace raven {
       return types;
     }
 
+    // fraction of positions in [start, end) in repeat windows (the CNN has
+    // no repetitive class; see set_repeat_windows)
     float return_repetitve(std::uint32_t start, std::uint32_t end){
-      return kmer_type_fraction(start, end, kMerType::Repetitive);
+      return repeat_fraction(start, end);
     }
 
     float return_haploid(std::uint32_t start, std::uint32_t end){
@@ -74,6 +76,32 @@ namespace raven {
 
     float return_ratio(std::uint32_t start, uint32_t end, kMerType kmer_type){
       return kmer_type_fraction(start, end, kmer_type);
+    }
+
+    // return_haploid, return_erroneous and return_repetitve of [start, end)
+    // in one pass over its windows (the same values)
+    void return_hap_err_rep(std::uint32_t start, std::uint32_t end,
+                            float &hap, float &err, float &rep) const {
+      hap = err = rep = 0.0f;
+      if (num_kmer_types_ == 0 || start >= end || end > num_kmer_types_) {
+        return;
+      }
+      const std::size_t last_window = kmer_types_.size() - 1;
+      const bool has_repeats = !repeat_windows_.empty();
+      std::uint32_t n_hap = 0, n_err = 0, n_rep = 0;
+      for (std::uint32_t i = start; i < end;) {
+        const std::size_t w = std::min<std::size_t>(i / kmer_type_window_, last_window);
+        const std::uint32_t segment_end = w == last_window ?
+            end : std::min<std::uint32_t>(end, (w + 1) * kmer_type_window_);
+        const std::uint32_t len = segment_end - i;
+        n_hap += kmer_types_[w] == kMerType::Haploid ? len : 0;
+        n_err += kmer_types_[w] == kMerType::Error ? len : 0;
+        n_rep += has_repeats && repeat_windows_[w] ? len : 0;
+        i = segment_end;
+      }
+      hap = static_cast<float>(n_hap) / (end - start);
+      err = static_cast<float>(n_err) / (end - start);
+      rep = has_repeats ? static_cast<float>(n_rep) / (end - start) : 0.0f;
     }
 
     std::uint32_t id() const {
@@ -168,7 +196,14 @@ namespace raven {
 
     void clear_k_mer_types(){
       std::vector<kMerType>().swap(kmer_types_);
+      std::vector<bool>().swap(repeat_windows_);
       num_kmer_types_ = 0;
+    }
+
+    // Per window of the k-mer types (set_k_mer_type_windows, same windows),
+    // whether most of its k-mers are repeated (count above a threshold).
+    void set_repeat_windows(std::vector<bool> windows){
+      repeat_windows_ = std::move(windows);
     }
 
     void set_backbone(){
@@ -335,6 +370,27 @@ namespace raven {
           });
       return static_cast<float>(total) / (end - start);
     }
+
+    // fraction of positions in [start, end) whose window is a repeat window
+    float repeat_fraction(std::uint32_t start, std::uint32_t end) const {
+      if (num_kmer_types_ == 0 || repeat_windows_.empty() || start >= end ||
+          end > num_kmer_types_) {
+        return 0.0;
+      }
+      const std::size_t last_window = repeat_windows_.size() - 1;
+      std::uint32_t total = 0;
+      for (std::uint32_t i = start; i < end;) {
+        const std::size_t w = std::min<std::size_t>(i / kmer_type_window_, last_window);
+        const std::uint32_t segment_end = w == last_window ?
+            end : std::min<std::uint32_t>(end, (w + 1) * kmer_type_window_);
+        if (repeat_windows_[w]) {
+          total += segment_end - i;
+        }
+        i = segment_end;
+      }
+      return static_cast<float>(total) / (end - start);
+    }
+    std::vector<bool> repeat_windows_;
     std::vector<Region> chimeric_regions_;
     std::vector<Region> repetitive_regions_;
     bool backbone_pile_;

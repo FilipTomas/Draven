@@ -3,6 +3,7 @@
 #define RAVEN_GRAPH_CONSTRUCTOR_H
 
 #include <functional>
+#include <fstream>
 #include <memory>
 #include <string>
 #include "biosoup/nucleic_acid.hpp"
@@ -118,6 +119,16 @@ private:
   // Reads group `group` of the spilled candidates into correction_candidates_
   // (only the piles of reads that will be corrected).
   void LoadCandidateGroup(std::uint32_t group);
+  // Whether read i is corrected: a backbone read, not strongly contained, and
+  // listed in --target-reads if that was given.
+  bool IsCorrected(std::uint32_t i) const;
+  // Reads --target-reads into target_mask_ (exits if no name matches).
+  void LoadTargetReads(const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
+                       const std::string &path);
+  // Logs how many reads (and bases) are corrected, strongly contained, or
+  // left out with only weak candidates, and lists the latter in
+  // untargeted_reads.tsv.
+  void LogCorrectionTargets(const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences);
   // Totals of SelectCorrectionOverlaps over the groups of piles it runs on.
   struct SelectionStats {
     std::uint64_t candidates = 0;
@@ -207,10 +218,26 @@ void ResolveContainedReads(std::vector<std::unique_ptr<biosoup::NucleicAcid>>& s
   std::shared_ptr<thread_pool::ThreadPool> thread_pool_;
   // Populated by LoadAndCount (overlapped load+count); reused by MapSequencesFast.
   std::unique_ptr<ram::KmerCounter> internal_counter_;
+  // LoadAndCount: totals over every counted read (with --keep-reads, also
+  // the reads it dropped), for estimates from the counter's k-mer counts
+  std::uint64_t counted_reads_ = 0;
+  std::uint64_t counted_bases_ = 0;
+  std::uint64_t counted_kmer_instances_ = 0;
   // Correction path: containment votes applied while mapping stores overlaps
   // (empty when not tracking), and the threshold for strong containment.
   std::vector<std::uint32_t> containment_votes_;
   std::uint32_t containment_threshold_ = 3;
+  // --nohap-containment (0: off), see NohapContainmentVote
+  float nohap_containment_ = 0.f;
+  // An overlap with no haploid signal in a read, not between two HOR reads,
+  // with diploid Jaccard over --nohap-containment: votes as a strong one
+  template <typename Candidate>
+  bool NohapContainmentVote(const Candidate& o) const {
+    // the complement of has_hap_signal where the label is set
+    return nohap_containment_ > 0.f && !(o.q_hor && o.t_hor) &&
+           !(o.lhs_hap > 0.0005 && o.rhs_hap > 0.0005) &&
+           o.diploid_jaccard_full_overlap > nohap_containment_;
+  }
   // Correction path: candidate overlaps per read, from mapping to selection
   std::vector<std::vector<correction_candidate>> correction_candidates_;
   // With --spill-dir, mapping writes the candidates here instead, and
@@ -219,6 +246,23 @@ void ResolveContainedReads(std::vector<std::unique_ptr<biosoup::NucleicAcid>>& s
   // With --spill-dir, LoadAndCount writes the qualities here and sketching
   // reads each read's back.
   std::unique_ptr<QualitySpill> quality_spill_;
+  // With --target-reads, the reads to correct (empty: every target read);
+  // mapping keeps no candidates in other piles.
+  std::vector<bool> target_mask_;
+  // Correction path: reads that got at least one candidate pile entry, for
+  // the log of which reads are corrected and which are not.
+  std::vector<bool> has_candidate_;
+  // --dump-candidates: one line per candidate overlap as mapping stores it
+  std::unique_ptr<std::ofstream> candidate_dump_;
+  std::string candidate_dump_prefix_;
+  // Compute the overhang lengths, error and repeat fractions and found-span
+  // and overhang Jaccards of every candidate (for a DRAVEN_RF 2 model and
+  // for the training dump; a DRAVEN_RF 1 model was trained with them 0).
+  bool compute_restored_features_ = false;
+  // ... the diploid Jaccards of the extrapolated ends (DRAVEN_RF 3, dump)
+  bool compute_end_jaccards_ = false;
+  // ... and the found-span Jaccard (DRAVEN_RF 4, dump)
+  bool compute_found_span_jaccard_ = false;
 
   double disagreement_;
 };

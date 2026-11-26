@@ -12,7 +12,10 @@
 #include <filesystem>
 #include <cassert>
 #include <future>
+#include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -363,6 +366,8 @@ Graph_Constructor::Graph_Constructor(Graph &graph, std::shared_ptr<thread_pool::
                                 std::make_shared<thread_pool::ThreadPool>(1)) {
 }
 
+[[noreturn]] static void ExitWithoutTeardown();
+
 void Graph_Constructor::LoadAndCount(
     const std::string &sequence_path,
     Program_Parameters &param,
@@ -399,6 +404,24 @@ void Graph_Constructor::LoadAndCount(
     quality_spill_.reset(new QualitySpill(param.spill_dir));
   }
 
+  // --keep-reads: every read is counted, only the listed ones are kept
+  std::unordered_set<std::string> keep_names;
+  if (!param.keep_reads_path.empty()) {
+    std::ifstream in(param.keep_reads_path);
+    std::string line;
+    while (std::getline(in, line)) {
+      std::istringstream fields(line);
+      std::string name;
+      if (fields >> name) keep_names.insert(name);
+    }
+    std::cerr << "[raven::] --keep-reads: " << keep_names.size()
+              << " names" << std::endl;
+  }
+  // dropped reads stay allocated until counting is done (CountAsync keeps
+  // their pointers)
+  std::vector<std::unique_ptr<biosoup::NucleicAcid>> dropped;
+  std::uint64_t dropped_bases = 0;
+
   biosoup::Timer timer{};
   timer.Start();
 
@@ -422,8 +445,19 @@ void Graph_Constructor::LoadAndCount(
     }
     for (const auto &read : chunk) {
       internal_counter_->CountAsync(read.get());
+      ++counted_reads_;
+      counted_bases_ += read->inflated_len;
+      if (read->inflated_len >= param.kmer_len) {
+        counted_kmer_instances_ += read->inflated_len - param.kmer_len + 1;
+      }
     }
     for (auto &read : chunk) {
+      if (!keep_names.empty() && keep_names.count(read->name) == 0) {
+        dropped_bases += read->inflated_len;
+        std::vector<std::uint8_t>().swap(read->quality);  // not counted
+        dropped.emplace_back(std::move(read));
+        continue;
+      }
       if (quality_spill_) {
         quality_spill_->Add(*read);  // counting does not read qualities
       }
@@ -436,6 +470,25 @@ void Graph_Constructor::LoadAndCount(
   std::cerr << "[raven::] loaded + counted " << total << " sequences ("
             << internal_counter_->num_distinct() << " distinct k-mers >= 2) "
             << std::fixed << timer.Stop() << "s" << std::endl;
+  if (!keep_names.empty()) {
+    std::vector<std::unique_ptr<biosoup::NucleicAcid>>().swap(dropped);
+    // ids index the piles and overlaps: number the kept reads 0..n-1
+    for (std::uint32_t i = 0; i < sequences.size(); ++i) {
+      sequences[i]->id = i;
+    }
+    biosoup::NucleicAcid::num_objects = sequences.size();
+    std::uint64_t kept_bases = 0;
+    for (const auto &it : sequences) kept_bases += it->inflated_len;
+    std::cerr << "[raven::] --keep-reads: kept " << sequences.size() << " of "
+              << total << " reads (" << kept_bases / 1e9 << " of "
+              << (kept_bases + dropped_bases) / 1e9
+              << " Gb); k-mers counted over all of them" << std::endl;
+    if (sequences.empty()) {
+      std::cerr << "[raven::] error: no --keep-reads name matches a read"
+                << std::endl;
+      std::exit(1);
+    }
+  }
   if (quality_spill_) {
     quality_spill_->Finish();
     std::cerr << std::fixed << std::setprecision(2) << "[raven::] wrote "
@@ -578,13 +631,104 @@ static void ReleaseFreedMemory(const char *stage) {
             << timer.Stop() << "s" << std::endl;
 }
 
+bool Graph_Constructor::IsCorrected(std::uint32_t i) const {
+  return i < graph_.piles_.size() && graph_.piles_[i]->is_backbone() &&
+         !graph_.piles_[i]->is_strong_contained() &&
+         (target_mask_.empty() || target_mask_[i]);
+}
+
+void Graph_Constructor::LoadTargetReads(
+    const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
+    const std::string &path) {
+  std::unordered_map<std::string, std::uint32_t> id_of;
+  id_of.reserve(sequences.size());
+  for (std::uint32_t i = 0; i < sequences.size(); ++i) {
+    id_of.emplace(sequences[i]->name, i);
+  }
+  target_mask_.assign(sequences.size(), false);
+  std::ifstream in(path);
+  std::string line;
+  std::uint64_t requested = 0, found = 0;
+  while (std::getline(in, line)) {
+    // the first field, so a cluster.tsv-like name column also works
+    std::istringstream fields(line);
+    std::string name;
+    if (!(fields >> name)) continue;
+    ++requested;
+    const auto it = id_of.find(name);
+    if (it != id_of.end() && !target_mask_[it->second]) {
+      target_mask_[it->second] = true;
+      ++found;
+    }
+  }
+  std::cerr << "[raven::] --target-reads: " << found << " of " << requested
+            << " names found in the reads" << std::endl;
+  if (found == 0) {
+    std::cerr << "[raven::] error: no --target-reads name matches a read" << std::endl;
+    ExitWithoutTeardown();
+  }
+}
+
+void Graph_Constructor::LogCorrectionTargets(
+    const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences) {
+  // A read is backbone only through a strong (label 1 or 2) overlap or 1-2
+  // containment votes, so reads with only weak candidates are not corrected.
+  enum Status { kTarget, kContained, kWeakOnly, kNoCandidates, kNumStatus };
+  std::uint64_t reads[kNumStatus] = {}, bases[kNumStatus] = {};
+  std::uint64_t requested_targets = 0, requested_not_targets = 0;
+  std::ofstream untargeted("untargeted_reads.tsv");
+  untargeted << "read\tlength\thor_percent\n";
+  std::ofstream read_dump;
+  if (!candidate_dump_prefix_.empty()) {
+    read_dump.open(candidate_dump_prefix_ + ".reads.tsv");
+    read_dump << "id\tname\tlength\tstatus\tis_hor\thor_percent\n";
+  }
+  static const char *kStatusName[] = {"target", "contained", "weak_only",
+                                      "no_candidates"};
+  for (std::uint32_t i = 0; i < sequences.size(); ++i) {
+    const auto &pile = graph_.piles_[i];
+    const Status s = pile->is_strong_contained() ? kContained
+                     : pile->is_backbone()       ? kTarget
+                     : has_candidate_[i]         ? kWeakOnly
+                                                 : kNoCandidates;
+    ++reads[s];
+    bases[s] += sequences[i]->inflated_len;
+    if (read_dump.is_open()) {
+      read_dump << i << '\t' << sequences[i]->name << '\t'
+                << sequences[i]->inflated_len << '\t' << kStatusName[s] << '\t'
+                << pile->is_hor() << '\t' << pile->get_hor_percent() << '\n';
+    }
+    if (s == kWeakOnly) {
+      untargeted << sequences[i]->name << '\t' << sequences[i]->inflated_len
+                 << '\t' << pile->get_hor_percent() << '\n';
+    }
+    if (!target_mask_.empty() && target_mask_[i]) {
+      ++(s == kTarget ? requested_targets : requested_not_targets);
+    }
+  }
+  auto gb = [](std::uint64_t b) { return b / 1e9; };
+  std::cerr << std::fixed << std::setprecision(3)
+            << "[raven::] reads: " << reads[kTarget] << " backbone, not contained ("
+            << gb(bases[kTarget]) << " Gb); " << reads[kContained]
+            << " strongly contained (" << gb(bases[kContained]) << " Gb); "
+            << reads[kWeakOnly] << " with only weak candidates, not corrected ("
+            << gb(bases[kWeakOnly]) << " Gb, untargeted_reads.tsv); "
+            << reads[kNoCandidates] << " without candidates ("
+            << gb(bases[kNoCandidates]) << " Gb)" << std::endl;
+  if (!target_mask_.empty()) {
+    std::cerr << "[raven::] --target-reads: " << requested_targets
+              << " are corrected, " << requested_not_targets
+              << " are not backbone or are contained" << std::endl;
+  }
+}
+
 void Graph_Constructor::LoadCandidateGroup(std::uint32_t group) {
   biosoup::Timer timer{};
   timer.Start();
   // only the piles of reads that will be corrected, as selection scores
   const std::uint64_t bytes = candidate_spill_->Load(
       group, correction_candidates_, [&](std::uint32_t i) -> bool {
-        return graph_.piles_[i]->is_backbone() && !graph_.piles_[i]->is_strong_contained();
+        return IsCorrected(i);
       });
   std::cerr << std::fixed << std::setprecision(2) << "[raven::] candidate group "
             << group + 1 << " / " << candidate_spill_->num_groups() << ": read "
@@ -600,6 +744,21 @@ void Graph_Constructor::ConstructCorrectionOverlaps(std::vector<std::unique_ptr<
     const bool compute_overlaps = param.dump_overlaps_only ||
                                   param.dump_all_overlaps ||
                                   !param.rf_model_path.empty();
+
+    // Loaded before mapping: its version says which features mapping computes.
+    overlap_selection::RandomForest forest;
+    if (!param.rf_model_path.empty()) {
+      forest.Load(param.rf_model_path);
+      std::cerr << "[raven::SelectCorrectionOverlaps] loaded " << forest.num_trees()
+                << " trees (DRAVEN_RF " << forest.version() << ") from "
+                << param.rf_model_path << std::endl;
+    }
+    // the training dump gets every feature
+    compute_restored_features_ =
+        param.dump_overlaps_only || forest.uses_restored_features();
+    compute_end_jaccards_ = param.dump_overlaps_only || forest.uses_end_jaccards();
+    compute_found_span_jaccard_ =
+        param.dump_overlaps_only || forest.uses_found_span_jaccard();
 
     if (compute_overlaps) {
       ConstructOverlapsForCorrection(sequences, extended_overlaps, timer, param);
@@ -622,7 +781,7 @@ void Graph_Constructor::ConstructCorrectionOverlaps(std::vector<std::unique_ptr<
           }
         }
         for (std::uint32_t i = 0; i < correction_candidates_.size(); ++i) {
-          if (!graph_.piles_[i]->is_backbone() || graph_.piles_[i]->is_strong_contained()) {
+          if (!IsCorrected(i)) {
             continue;
           }
           for (const auto &c : correction_candidates_[i]) {
@@ -645,25 +804,47 @@ void Graph_Constructor::ConstructCorrectionOverlaps(std::vector<std::unique_ptr<
       std::cerr << "[raven::] error: cannot open correction.paf" << std::endl;
       ExitWithoutTeardown();
     }
+    // With --rf-sub-top-k, the overlaps also among the top sub-K of a window
+    // go to a second PAF as well (the same alignments, aligned once).
+    const bool write_sub = compute_overlaps && param.rf_sub_top_k > 0;
+    const std::string sub_paf_name =
+        "correction.top" + std::to_string(param.rf_sub_top_k) + ".paf";
+    std::ofstream sub_paf;
+    if (write_sub) {
+      sub_paf.open(sub_paf_name);
+      if (!sub_paf) {
+        std::cerr << "[raven::] error: cannot open " << sub_paf_name << std::endl;
+        ExitWithoutTeardown();
+      }
+    }
     std::mutex paf_mutex;
     std::uint64_t written = 0;
     std::uint64_t skipped = 0;
+    std::uint64_t sub_written = 0;
     auto write_pile = [&](std::uint32_t i) -> void {
       CorrectionPafText text =
           graph_.FormatCorrectionOverlaps(extended_overlaps[i], sequences);
+      CorrectionPafText sub_text;
+      if (write_sub) {
+        std::vector<extended_overlap> sub;
+        for (const auto &it : extended_overlaps[i]) {
+          if (it.rf_sub_selected) sub.push_back(it);
+        }
+        sub_text = graph_.FormatCorrectionOverlaps(sub, sequences);
+      }
       std::vector<extended_overlap>().swap(extended_overlaps[i]);
       std::lock_guard<std::mutex> lock(paf_mutex);
       paf << text.paf;
       std::cerr << text.log;
       written += text.written;
       skipped += text.skipped;
+      if (write_sub) {
+        sub_paf << sub_text.paf;  // its log repeats lines of text.log
+        sub_written += sub_text.written;
+      }
     };
 
     if (compute_overlaps) {
-      overlap_selection::RandomForest forest;
-      forest.Load(param.rf_model_path);
-      std::cerr << "[raven::SelectCorrectionOverlaps] loaded " << forest.num_trees()
-                << " trees from " << param.rf_model_path << std::endl;
       const std::uint32_t num_groups =
           candidate_spill_ ? candidate_spill_->num_groups() : 1;
       biosoup::Timer selection_timer{};
@@ -744,6 +925,12 @@ void Graph_Constructor::ConstructCorrectionOverlaps(std::vector<std::unique_ptr<
     std::cerr << "[raven::Graph::PrintCorrectionOverlaps] printed "
               << written << " overlaps, skipped " << skipped
               << " (written while aligning)" << std::endl;
+    if (write_sub) {
+      sub_paf.close();
+      std::cerr << "[raven::Graph::PrintCorrectionOverlaps] printed " << sub_written
+                << " of them (top " << param.rf_sub_top_k << " of a window) to "
+                << sub_paf_name << std::endl;
+    }
     std::cerr << "[raven::Graph::Construct] reached checkpoint "
               << std::fixed << timer.Stop() << "s"
               << std::endl;
@@ -764,16 +951,15 @@ void Graph_Constructor::SelectCorrectionOverlaps(
     SelectionStats &stats) {
 
   // Same reads PrintBackboneOverlapsWithFeatures dumps for the notebook.
-  auto is_corrected = [&](std::uint32_t i) -> bool {
-    return i < graph_.piles_.size() && graph_.piles_[i]->is_backbone() &&
-           !graph_.piles_[i]->is_strong_contained();
-  };
+  auto is_corrected = [&](std::uint32_t i) -> bool { return IsCorrected(i); };
 
   auto &candidates = correction_candidates_;
   last = std::min<std::uint32_t>(last, candidates.size());
   // per pile of the range, from index i - first
   std::vector<std::vector<double>> probabilities(last > first ? last - first : 0);
   std::vector<std::vector<bool>> selected(probabilities.size());
+  std::vector<std::vector<bool>> sub_selected(
+      param.rf_sub_top_k > 0 ? probabilities.size() : 0);
 
   auto score_pile = [&](std::uint32_t i) -> void {
     if (!is_corrected(i) || candidates[i].empty()) return;
@@ -802,7 +988,8 @@ void Graph_Constructor::SelectCorrectionOverlaps(
 
     selected[i - first] = overlap_selection::SelectWindowTopK(
         pile, probs, target_length, param.rf_window_size, param.rf_top_k,
-        param.rf_require_full_window);
+        param.rf_require_full_window, param.rf_sub_top_k,
+        sub_selected.empty() ? nullptr : &sub_selected[i - first]);
   };
 
   std::vector<std::future<void>> futures;
@@ -863,6 +1050,8 @@ void Graph_Constructor::SelectCorrectionOverlaps(
       edlib_align tmp = {};
       extended_overlap total_ovlp{overlap, tmp, 0, 0};
       total_ovlp.correction_overlap = false;
+      total_ovlp.rf_sub_selected =
+          !sub_selected.empty() && sub_selected[i - first][k];
       total_ovlp.anchors = std::move(pile[k].anchors);
       total_ovlp.lhs_begin_original = o.lhs_begin;
       total_ovlp.lhs_end_original = o.lhs_end;
@@ -1887,14 +2076,51 @@ void Graph_Constructor::ConstructOverlapsForCorrection(std::vector<std::unique_p
   if (!param.dump_all_overlaps) {
     containment_votes_.assign(sequences.size(), 0);
     containment_threshold_ = 3;
+    nohap_containment_ = static_cast<float>(param.nohap_containment);
+    if (nohap_containment_ > 0.f) {
+      std::cerr << "[raven::] --nohap-containment: overlaps without haploid "
+                   "signal vote for containment if diploid Jaccard > "
+                << std::defaultfloat << nohap_containment_ << std::endl;
+    }
     correction_candidates_.assign(sequences.size(), {});
+    has_candidate_.assign(sequences.size(), false);
     if (!param.spill_dir.empty()) {
       candidate_spill_.reset(
           new CandidateSpill(param.spill_dir, param.spill_groups, sequences.size()));
     }
+    if (!param.target_reads_path.empty()) {
+      LoadTargetReads(sequences, param.target_reads_path);
+    }
+    if (!param.dump_candidates_prefix.empty()) {
+      candidate_dump_prefix_ = param.dump_candidates_prefix;
+      candidate_dump_.reset(new std::ofstream(candidate_dump_prefix_ + ".candidates.tsv"));
+      if (!*candidate_dump_) {
+        std::cerr << "[raven::] error: cannot write " << candidate_dump_prefix_
+                  << ".candidates.tsv" << std::endl;
+        std::exit(1);
+      }
+      // read ids index <prefix>.reads.tsv; coordinates as stored (extended
+      // to the read ends by the smaller overhang) and as found (_orig);
+      // type: 1 lhs contained, 2 rhs contained, 3/4 dovetail; label: 1
+      // strong, 2 HOR/backbone-only, 0 weak; nohap_vote: votes for
+      // containment as a strong one (--nohap-containment)
+      *candidate_dump_ << "lhs\trhs\tstrand\tlhs_begin\tlhs_end\trhs_begin\trhs_end"
+                          "\tlhs_begin_orig\tlhs_end_orig\trhs_begin_orig\trhs_end_orig"
+                          "\tscore\tlabel\ttype\tjaccard\tlhs_hap\trhs_hap"
+                          "\tdip_jaccard\tq_hor\tt_hor\tnohap_vote\n";
+    }
   }
 
   MapSequencesFast(sequences, extended_overlaps, timer, param);
+  if (candidate_dump_) {
+    candidate_dump_->close();
+    if (!*candidate_dump_) {
+      std::cerr << "[raven::] error: cannot write " << candidate_dump_prefix_
+                << ".candidates.tsv" << std::endl;
+      std::exit(1);
+    }
+    candidate_dump_.reset();
+  }
 
   if (candidate_spill_) {
     candidate_spill_->Finish();
@@ -1947,6 +2173,11 @@ void Graph_Constructor::ConstructOverlapsForCorrection(std::vector<std::unique_p
   // exit(0);
 
   ResolveContainedCandidates(timer);
+  LogCorrectionTargets(sequences);
+  if (param.stop_after_containment) {
+    std::cerr << "[raven::] --stop-after-containment: done" << std::endl;
+    ExitWithoutTeardown();
+  }
 
   std::cerr << "Resolved Contained!" << std::endl;
   //graph_.PrintOverlaps(extended_overlaps, sequences, true, param.paf_after_contained_filename);
@@ -2335,7 +2566,12 @@ KmerPositions& ThreadKmerPositions() {
 struct CoveragePeaks {
   float diploid = 0;
   float haploid = 0;
+  std::uint32_t trough = 0;  // the histogram's minimum past the error k-mers
 };
+
+// the diploid and haploid peaks in hist past its trough `low`
+static CoveragePeaks PeaksPastTrough(const std::vector<std::uint64_t> &hist,
+                                     std::uint32_t low, std::uint32_t kMax);
 
 static CoveragePeaks EstimateCoveragePeaks(const ram::KmerCounter &counter) {
   constexpr std::uint32_t kMax = 1000;  // bin kMax holds every larger count
@@ -2346,6 +2582,40 @@ static CoveragePeaks EstimateCoveragePeaks(const ram::KmerCounter &counter) {
   while (low + 1 < kMax && hist[low + 1] <= hist[low]) {
     ++low;
   }
+  CoveragePeaks result = PeaksPastTrough(hist, low, kMax);
+  result.trough = low;
+  return result;
+}
+
+// Sum of the counts of the k-mers counted at least min_count times: the
+// k-mer instances in the reads that are (mostly) free of errors.
+static std::uint64_t SolidKmerInstances(
+    const ram::KmerCounter &counter, std::uint32_t min_count,
+    thread_pool::ThreadPool &pool) {
+  const std::size_t num_shards = counter.num_shards();
+  const std::size_t num_tasks = std::min<std::size_t>(4 * pool.num_threads(), num_shards);
+  std::vector<std::future<std::uint64_t>> futures;
+  futures.reserve(num_tasks);
+  for (std::size_t t = 0; t < num_tasks; ++t) {
+    futures.emplace_back(pool.Submit([&, t]() -> std::uint64_t {
+      std::uint64_t sum = 0;
+      for (std::size_t s = t; s < num_shards; s += num_tasks) {
+        counter.ForEachInShard(s, [&](std::uint64_t, std::uint64_t, std::uint32_t c) {
+          if (c >= min_count) sum += c;
+        });
+      }
+      return sum;
+    }));
+  }
+  std::uint64_t total = 0;
+  for (auto &it : futures) {
+    total += it.get();
+  }
+  return total;
+}
+
+static CoveragePeaks PeaksPastTrough(const std::vector<std::uint64_t> &hist,
+                                     std::uint32_t low, std::uint32_t kMax) {
   // the highest bin in [from, to], or 0 if the range is empty
   auto argmax = [&](std::uint32_t from, std::uint32_t to) -> std::uint32_t {
     to = std::min(to, kMax - 1);
@@ -2382,6 +2652,49 @@ static CoveragePeaks EstimateCoveragePeaks(const ram::KmerCounter &counter) {
     return {static_cast<float>(peak), static_cast<float>(half)};
   }
   return {static_cast<float>(peak), peak / 2.0f};
+}
+
+// --cnn-classes file: 8 B magic "WCLSv1\0\0", then per read u32 name_len,
+// name, u32 n_win, u8 class[n_win] (0 D, 1 H, 2 E); indexed by read id
+static std::vector<std::vector<std::uint8_t>> LoadWindowClasses(
+    const std::string &path,
+    const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences) {
+  std::unordered_map<std::string, std::uint32_t> id_of;
+  id_of.reserve(sequences.size());
+  for (std::uint32_t i = 0; i < sequences.size(); ++i) {
+    id_of.emplace(sequences[i]->name, i);
+  }
+  std::vector<std::vector<std::uint8_t>> classes(sequences.size());
+  std::ifstream in(path, std::ios::binary);
+  char magic[8] = {};
+  if (!in.read(magic, 8) || std::string(magic, 6) != "WCLSv1") {
+    std::cerr << "[raven::] error: " << path << " is not a window class file"
+              << std::endl;
+    std::exit(1);
+  }
+  std::uint64_t records = 0, matched = 0;
+  std::uint32_t len = 0;
+  std::string name;
+  while (in.read(reinterpret_cast<char *>(&len), 4)) {
+    name.resize(len);
+    std::uint32_t n_win = 0;
+    if (!in.read(&name[0], len) || !in.read(reinterpret_cast<char *>(&n_win), 4)) {
+      break;
+    }
+    std::vector<std::uint8_t> c(n_win);
+    if (!in.read(reinterpret_cast<char *>(c.data()), n_win)) {
+      break;
+    }
+    ++records;
+    const auto it = id_of.find(name);
+    if (it != id_of.end()) {
+      classes[it->second] = std::move(c);
+      ++matched;
+    }
+  }
+  std::cerr << "[raven::] --cnn-classes: " << records << " reads in " << path
+            << ", " << matched << " match a read" << std::endl;
+  return classes;
 }
 
 void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
@@ -2423,6 +2736,62 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   // there is an internal counter.
   float cnn_diploid_coverage = 50.0f;
   float cnn_haploid_coverage = 25.0f;
+  // With compute_restored_features_, a CNN window is a repeat window if most
+  // of its k-mers occur more than this many times (set below: 3x the diploid
+  // k-mer peak, i.e. about 3 copies per haplotype).
+  float repeat_count = 1.5f * param.coverage;
+  // A read is a HOR read if >= --hor-percent of its solid k-mers (counts at
+  // or past the histogram's error trough) occur more than hor_count times
+  // (set below from --hor-count, else ~1150 copies per haplotype pair: 1150x
+  // the diploid k-mer peak, 30000 at the peak of 26 it was set for). Solid
+  // k-mers, so a satellite read is near 100% whatever its error rate; with
+  // genome-wide counts, Alu/L1 k-mers put ordinary reads at 2-20%.
+  float hor_count = param.hor_count > 0 ? static_cast<float>(param.hor_count) : 30000.f;
+  float solid_count = 2.f;  // set below: the error trough
+
+  // --cnn-classes: window classes per read given in a file (e.g. truth for
+  // an oracle run); a read with none, or with another window count, runs
+  // the CNN
+  std::vector<std::vector<std::uint8_t>> given_classes;
+  std::atomic<std::uint64_t> given_used{0}, given_fallback{0};
+
+  // --dump-cnn: per read, its sequence, the CNN's per-position inputs (count
+  // before the 200 clip, average and minimum base quality of the k-mer) and
+  // window classes; read by scripts/cnn_eval/cnn_dump.py
+  std::FILE *cnn_dump = nullptr;
+  std::mutex cnn_dump_mutex;
+  std::uint64_t cnn_dump_reads = 0;
+  auto write_cnn_dump = [&](std::uint32_t i,
+                            const std::vector<std::uint16_t> &counts,
+                            const std::vector<std::uint32_t> &avg_q,
+                            const std::vector<std::uint32_t> &min_q,
+                            const std::vector<std::uint8_t> &classes) {
+    const std::string seq = sequences[i]->InflateData();
+    const std::string &name = sequences[i]->name;
+    std::vector<std::uint8_t> q(2 * counts.size());
+    for (std::size_t l = 0; l < counts.size(); ++l) {
+      q[l] = static_cast<std::uint8_t>(std::min<std::uint32_t>(avg_q[l], 255));
+      q[counts.size() + l] =
+          static_cast<std::uint8_t>(std::min<std::uint32_t>(min_q[l], 255));
+    }
+    const std::uint32_t name_len = name.size();
+    const std::uint32_t read_len = seq.size();
+    const std::uint32_t n_pos = counts.size();
+    const std::uint32_t n_win = classes.size();
+    const std::uint8_t is_hor = graph_.piles_[i]->is_hor() ? 1 : 0;
+    std::lock_guard<std::mutex> lock(cnn_dump_mutex);
+    std::fwrite(&name_len, 4, 1, cnn_dump);
+    std::fwrite(name.data(), 1, name_len, cnn_dump);
+    std::fwrite(&read_len, 4, 1, cnn_dump);
+    std::fwrite(seq.data(), 1, read_len, cnn_dump);
+    std::fwrite(&n_pos, 4, 1, cnn_dump);
+    std::fwrite(counts.data(), 2, n_pos, cnn_dump);
+    std::fwrite(q.data(), 1, q.size(), cnn_dump);
+    std::fwrite(&n_win, 4, 1, cnn_dump);
+    std::fwrite(classes.data(), 1, n_win, cnn_dump);
+    std::fwrite(&is_hor, 1, 1, cnn_dump);
+    ++cnn_dump_reads;
+  };
 
   // Set below: sketching also builds each read's minimizers (fused path).
   // They are kept for the index and mapping, or, for a two-pass index, only
@@ -2457,11 +2826,33 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     }
 
     if (!sketch.empty()) {
-      int over_30k = std::count_if(sketch.begin(), sketch.end(), [](float v) { return v > 30000.f; });
-      float hor_pct = 100.f * over_30k / (float)sketch.size();
+      std::size_t solid = 0, high = 0;
+      for (const float v : sketch) {
+        solid += v >= solid_count;
+        high += v > hor_count;
+      }
+      const float hor_pct = solid > 0 ? 100.f * high / solid : 0.f;
       graph_.piles_[i]->set_hor_percent(hor_pct);
-      if (over_30k >= (int)(sketch.size() * 0.05)) {
+      if (solid > 0 && hor_pct >= param.hor_percent) {
         graph_.piles_[i]->set_is_hor();
+      }
+    }
+
+    // repeated k-mers per 10 positions (the CNN's windows), before its clip
+    std::vector<std::uint8_t> repeated_per_10;
+    if (compute_restored_features_) {
+      repeated_per_10.assign((sketch.size() + 9) / 10, 0);
+      for (std::size_t l = 0; l < sketch.size(); ++l) {
+        repeated_per_10[l / 10] += sketch[l] > repeat_count;
+      }
+    }
+
+    std::vector<std::uint16_t> dump_counts;
+    if (cnn_dump) {
+      dump_counts.resize(sketch.size());
+      for (std::size_t l = 0; l < sketch.size(); ++l) {
+        dump_counts[l] = static_cast<std::uint16_t>(
+            std::min<float>(sketch[l], 65535.f));
       }
     }
 
@@ -2487,59 +2878,80 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     const int64_t L = cnn_input.num_windows;
     if (!cnn_input.defined || L == 0) {
       graph_.piles_[i]->clear_k_mer_types();
+      if (cnn_dump && !sketch.empty()) {
+        write_cnn_dump(i, dump_counts, avg_base_qualities, min_base_qualities, {});
+      }
       return;
     }
 
-    const float g0 = cnn_diploid_coverage;
-    const float g1 = cnn_haploid_coverage;
+    std::vector<std::uint8_t> classes;
+    if (!given_classes.empty() &&
+        given_classes[i].size() == static_cast<std::size_t>(L)) {
+      classes = std::move(given_classes[i]);  // each read is sketched once
+      given_used.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      if (!given_classes.empty()) {
+        given_fallback.fetch_add(1, std::memory_order_relaxed);
+      }
+      const float g0 = cnn_diploid_coverage;
+      const float g1 = cnn_haploid_coverage;
 
-    torch::InferenceMode guard;
+      torch::InferenceMode guard;
 
-    // ---------------------------------------------------------
-    // Thread-local model
-    // ---------------------------------------------------------
-    thread_local torch::jit::script::Module cnnont_local =
-        torch::jit::load(cnnont_path, torch::kCPU);
+      // ---------------------------------------------------------
+      // Thread-local model
+      // ---------------------------------------------------------
+      thread_local torch::jit::script::Module cnnont_local =
+          torch::jit::load(cnnont_path, torch::kCPU);
 
-    thread_local bool cnnont_inited = false;
-    if (!cnnont_inited) {
-      cnnont_local.eval();
-      cnnont_inited = true;
+      thread_local bool cnnont_inited = false;
+      if (!cnnont_inited) {
+        cnnont_local.eval();
+        cnnont_inited = true;
+      }
+
+      // Thread-local buffers
+      thread_local torch::Tensor g_buf;
+      thread_local std::vector<torch::jit::IValue> inputs;
+
+      // Input tensor: [1, 12, L]
+      auto x = torch::from_blob(
+          cnn_input.X.data(),
+          {1, 12, L},
+          torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU)
+      );
+
+      if (!g_buf.defined()) {
+        g_buf = torch::empty(
+            {1, 2},
+            torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
+      }
+      g_buf[0][0] = g0;
+      g_buf[0][1] = g1;
+
+      inputs.clear();
+      inputs.push_back(x);
+      inputs.push_back(g_buf);
+
+      torch::Tensor logits = cnnont_local.forward(inputs).toTensor();
+
+      // ---------------------------------------------------------
+      // Convert logits -> class IDs
+      // Expected: [1, 3, L]
+      // ---------------------------------------------------------
+      torch::Tensor pred = logits.argmax(1).squeeze(0).to(torch::kCPU);  // [L]
+      auto pred_acc = pred.accessor<int64_t, 1>();
+
+      classes.resize(L);
+      for (int64_t w = 0; w < L; ++w) {
+        classes[w] = static_cast<std::uint8_t>(pred_acc[w]);
+      }
+      // Prevent potential optimization removal
+      volatile float sink = logits.reshape({-1})[0].item<float>();
+      (void)sink;
     }
 
-    // Thread-local buffers
-    thread_local torch::Tensor g_buf;
-    thread_local std::vector<torch::jit::IValue> inputs;
-
-    // Input tensor: [1, 12, L]
-    auto x = torch::from_blob(
-        cnn_input.X.data(),
-        {1, 12, L},
-        torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU)
-    );
-
-    if (!g_buf.defined()) {
-      g_buf = torch::empty(
-          {1, 2},
-          torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
-    }
-    g_buf[0][0] = g0;
-    g_buf[0][1] = g1;
-
-    inputs.clear();
-    inputs.push_back(x);
-    inputs.push_back(g_buf);
-
-    torch::Tensor logits = cnnont_local.forward(inputs).toTensor();
-
-    // ---------------------------------------------------------
-    // Convert logits -> class IDs
-    // Expected: [1, 3, L]
-    // ---------------------------------------------------------
-    torch::Tensor pred = logits.argmax(1).squeeze(0).to(torch::kCPU);  // [L]
-    auto pred_acc = pred.accessor<int64_t, 1>();
-
-    auto class_to_type = [](int64_t c) -> kMerType {
+    auto class_to_type = [](std::uint8_t c) -> kMerType {
       switch (c) {
         case 0: return kMerType::Diploid;  // D
         case 1: return kMerType::Haploid;  // H
@@ -2552,14 +2964,31 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     // take its class. The pile keeps them per window (1 B per 10 positions).
     std::vector<kMerType> window_types(L);
     for (int64_t w = 0; w < L; ++w) {
-      window_types[w] = class_to_type(pred_acc[w]);
+      window_types[w] = class_to_type(classes[w]);
+    }
+    if (cnn_dump) {
+      write_cnn_dump(i, dump_counts, avg_base_qualities, min_base_qualities, classes);
     }
     graph_.piles_[i]->set_k_mer_type_windows(
         std::move(window_types), 10, ids.size());
 
-    // Prevent potential optimization removal
-    volatile float sink = logits.reshape({-1})[0].item<float>();
-    (void)sink;
+    // the same windows: a repeat window if most of its k-mers are repeated
+    if (compute_restored_features_) {
+      std::vector<bool> repeat_windows(L);
+      for (int64_t w = 0; w < L; ++w) {
+        // the last window also holds the positions past it
+        const std::size_t to = w + 1 == L ? repeated_per_10.size() : w + 1;
+        std::uint32_t repeated = 0;
+        for (std::size_t j = w; j < to; ++j) {
+          repeated += repeated_per_10[j];
+        }
+        const std::size_t positions =
+            std::min<std::size_t>(sketch.size(), w + 1 == L ? sketch.size() : (w + 1) * 10) -
+            std::min<std::size_t>(sketch.size(), w * 10);
+        repeat_windows[w] = positions > 0 && 2 * repeated >= positions;
+      }
+      graph_.piles_[i]->set_repeat_windows(std::move(repeat_windows));
+    }
   };
 
   // Jaccard over two SORTED, DEDUPED vectors (same semantics as the previous
@@ -2660,8 +3089,15 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
       const std::vector<std::pair<std::uint32_t, std::uint32_t>>& lhs_positions,
       std::uint32_t rhs_id,
       const std::vector<std::pair<std::uint32_t, std::uint32_t>>& rhs_positions,
-      bool same_strand) -> float {
-    if (param.store_kmer_ids) {
+      bool same_strand,
+      std::uint32_t sample_bits = 0) -> float {
+    // With sample_bits = b > 0, only the k-mers whose hashed id has b leading
+    // zero bits (1 in 2^b, the same ones in both reads) are counted: a
+    // FracMinHash estimate of the Jaccard.
+    auto sampled_out = [&](std::uint64_t id) -> bool {
+      return sample_bits > 0 && (id * 0x9e3779b97f4a7c15ULL) >> (64 - sample_bits) != 0;
+    };
+    if (param.store_kmer_ids && sample_bits == 0) {
       return calc_jaccard(collect_sorted_kmers(query_id, lhs_positions),
                           collect_sorted_kmers(rhs_id, rhs_positions));
     }
@@ -2698,8 +3134,11 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
           if (in_lhs[bit >> 6] >> (bit & 63) & 1) {
             continue;  // position listed twice
           }
-          in_lhs[bit >> 6] |= 1ULL << (bit & 63);
           ++num_kmers;
+          if (sampled_out(query_ids[q])) {
+            continue;
+          }
+          in_lhs[bit >> 6] |= 1ULL << (bit & 63);
           in_lhs_filter.Add(query_ids[q]);
           if ((lhs_unique[q >> 6] >> (q & 63) & 1) ||
               !query_positions.Stamp(query_positions.FirstOf(q))) {
@@ -2734,6 +3173,9 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
       for (std::size_t k = 0; k < rhs_ids.size(); ++k) {
         const std::uint32_t pos = p.first + k;
         const std::uint64_t id = rhs_ids[k];
+        if (sampled_out(id)) {
+          continue;
+        }
         if (!(rhs_unique[pos >> 6] >> (pos & 63) & 1) && rhs_repeated.Mark(id, 2)) {
           continue;  // already counted
         }
@@ -2993,13 +3435,25 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
                                                     lhs_hap_positions, ovlp.rhs_id, rhs_hap_positions,
                                                     ovlp.strand);
         };
+        if (compute_restored_features_) {
+          // with the error and repeat fractions, in one pass (same lhs_hap)
+          graph_.piles_[ovlp.lhs_id]->return_hap_err_rep(
+              ovlp.lhs_begin > param.kmer_len ? ovlp.lhs_begin - param.kmer_len : 0,
+              ovlp.lhs_end - param.kmer_len,
+              total_ovlp.lhs_hap, total_ovlp.lhs_err, total_ovlp.lhs_rep);
+          graph_.piles_[ovlp.rhs_id]->return_hap_err_rep(
+              ovlp.rhs_begin > param.kmer_len ? ovlp.rhs_begin - param.kmer_len : 0,
+              ovlp.rhs_end - param.kmer_len,
+              total_ovlp.rhs_hap, total_ovlp.rhs_err, total_ovlp.rhs_rep);
+        } else {
         total_ovlp.lhs_hap = graph_.piles_[total_ovlp.overlap.lhs_id]->return_haploid(
           ovlp.lhs_begin > param.kmer_len ? ovlp.lhs_begin - param.kmer_len : 0,
           ovlp.lhs_end - param.kmer_len);
 
         total_ovlp.rhs_hap = graph_.piles_[total_ovlp.overlap.rhs_id]->return_haploid(
           ovlp.rhs_begin > param.kmer_len ? ovlp.rhs_begin - param.kmer_len : 0,
-          ovlp.rhs_end - param.kmer_len); 
+          ovlp.rhs_end - param.kmer_len);
+        }
 
         total_ovlp.score_to_length = static_cast<float>(total_ovlp.overlap.score) /
                                       static_cast<float>(overlap_length(total_ovlp.overlap));
@@ -3010,9 +3464,70 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
         total_ovlp.q_hor = graph_.piles_[total_ovlp.overlap.lhs_id]->is_hor();
         total_ovlp.t_hor = graph_.piles_[total_ovlp.overlap.rhs_id]->is_hor();
 
-        
+        // RF inputs only (the labels below do not read them): the
+        // extrapolated ends' lengths, the error and repeat fractions over the
+        // same positions as lhs_hap / rhs_hap, the Jaccard of every k-mer of
+        // the span ram found, and the diploid k-mer Jaccard of each
+        // extrapolated end, as in the code before 0e2c45f.
+        if (compute_restored_features_) {
+          const std::uint32_t k = param.kmer_len;
+          auto &lhs_pile = *graph_.piles_[ovlp.lhs_id];
+          auto &rhs_pile = *graph_.piles_[ovlp.rhs_id];
 
- 
+          const bool left_is_bigger = left_overhang > right_overhang;
+          total_ovlp.longer_overhang_len = left_is_bigger ? left_overhang : right_overhang;
+          total_ovlp.shorter_overhang_len = left_is_bigger ? right_overhang : left_overhang;
+
+          // (lhs/rhs_err and _rep are set with lhs/rhs_hap above)
+
+          // k-mer positions of the read span between a and b (either order)
+          auto span = [&](std::uint32_t a, std::uint32_t b) {
+            const std::uint32_t lo = std::min(a, b), hi = std::max(a, b);
+            return std::make_pair(lo > k ? lo - k : 0, hi > k ? hi - k : 0);
+          };
+          // every k-mer of the found spans is ~10x the k-mers of all other
+          // Jaccards, so it is estimated from 1 in 16 (FracMinHash); still
+          // costly, so only for DRAVEN_RF 4 (and the dump)
+          if (compute_found_span_jaccard_) {
+            constexpr std::uint32_t kFoundSpanSampleBits = 4;
+            total_ovlp.jaccard_non_extended_overlap = region_jaccard(
+                ids_of_query(), query_positions, ovlp.lhs_id,
+                {span(lhs_begin_original, lhs_end_original)}, ovlp.rhs_id,
+                {span(rhs_begin_original, rhs_end_original)}, ovlp.strand,
+                kFoundSpanSampleBits);
+          }
+
+          // diploid k-mers of one extrapolated end, on both reads (0 if the
+          // end is shorter than a k-mer)
+          auto end_jaccard = [&](std::uint32_t lhs_a, std::uint32_t lhs_b,
+                                 std::uint32_t rhs_a, std::uint32_t rhs_b) -> float {
+            if (std::max(lhs_a, lhs_b) - std::min(lhs_a, lhs_b) < k) {
+              return 0.0f;
+            }
+            const auto l = span(lhs_a, lhs_b);
+            const auto r = span(rhs_a, rhs_b);
+            const auto lhs_dip = lhs_pile.find_region_positions(kMerType::Diploid, l.first, l.second);
+            const auto rhs_dip = rhs_pile.find_region_positions(kMerType::Diploid, r.first, r.second);
+            if (lhs_dip.empty() || rhs_dip.empty()) {
+              return 0.0f;
+            }
+            return region_jaccard(ids_of_query(), query_positions, ovlp.lhs_id,
+                                  lhs_dip, ovlp.rhs_id, rhs_dip, ovlp.strand);
+          };
+          // the left end is before the found span on lhs; on rhs before it
+          // on the same strand, after it on the other
+          if (compute_end_jaccards_) {
+            const float left_end = ovlp.strand ?
+                end_jaccard(ovlp.lhs_begin, lhs_begin_original, ovlp.rhs_begin, rhs_begin_original) :
+                end_jaccard(ovlp.lhs_begin, lhs_begin_original, rhs_end_original, ovlp.rhs_end);
+            const float right_end = ovlp.strand ?
+                end_jaccard(lhs_end_original, ovlp.lhs_end, rhs_end_original, ovlp.rhs_end) :
+                end_jaccard(lhs_end_original, ovlp.lhs_end, ovlp.rhs_begin, rhs_begin_original);
+            total_ovlp.diploid_jaccard_longer = left_is_bigger ? left_end : right_end;
+            total_ovlp.diploid_jaccard_shorter = left_is_bigger ? right_end : left_end;
+          }
+        }
+
         bool has_hap_signal = (total_ovlp.lhs_hap > 0.0005) && (total_ovlp.rhs_hap > 0.0005);
         bool both_hor = total_ovlp.q_hor && total_ovlp.t_hor;
         bool low_hap = !has_hap_signal;
@@ -3130,28 +3645,92 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     peak_timer.Start();
     const CoveragePeaks peaks =
         counter ? EstimateCoveragePeaks(*counter) : CoveragePeaks{};
+    // Base coverage from k-mer counts. A k-mer is counted at its locus only
+    // if the read has no error in its k bases, so the peaks sit at the base
+    // coverage times the fraction of error-free k-mers (about half on ONT at
+    // k = 21; HiFi's are near the base coverage). That fraction is the share
+    // of the reads' k-mer instances in solid k-mers (counts past the trough).
+    std::uint64_t instances = 0, bases = 0, reads = sequences.size();
+    if (internal_counter_ && counted_reads_ > 0) {
+      // counted while loading: every read, also those --keep-reads dropped
+      reads = counted_reads_;
+      bases = counted_bases_;
+      instances = counted_kmer_instances_;
+    } else {
+      for (const auto &it : sequences) {
+        bases += it->inflated_len;
+        if (it->inflated_len >= param.kmer_len) {
+          instances += it->inflated_len - param.kmer_len + 1;
+        }
+      }
+    }
+    double error_free = 0;
+    float base_diploid = 0;
+    if (counter && peaks.diploid > 0 && instances > 0) {
+      error_free = static_cast<double>(
+          SolidKmerInstances(*counter, peaks.trough, *thread_pool_)) / instances;
+      if (error_free > 0) {
+        base_diploid = static_cast<float>(peaks.diploid / error_free);
+      }
+    }
+    if (peaks.trough > 0) {
+      solid_count = static_cast<float>(peaks.trough);
+    }
+    if (peaks.diploid > 0) {
+      repeat_count = 3.0f * peaks.diploid;
+      if (param.hor_count == 0) {
+        hor_count = 1150.0f * peaks.diploid;
+      }
+    }
+    if (counter) {
+      // The k-mer count histogram and the number of k-mer instances in the
+      // reads, for estimating base coverage from k-mer counts.
+      constexpr std::uint32_t kMaxBin = 10000;  // holds every larger count
+      const std::vector<std::uint64_t> hist = counter->Histogram(kMaxBin);
+      std::ofstream os("kmer_histogram.tsv");
+      os << "# k\t" << static_cast<std::uint32_t>(param.kmer_len) << "\n"
+         << "# reads\t" << reads << "\n"
+         << "# bases\t" << bases << "\n"
+         << "# kmer_instances\t" << instances << "\n"
+         << "# bloom_gb\t" << param.bloom_gb << "\n"
+         << "count\tdistinct_kmers\n";
+      for (std::uint32_t c = 0; c < hist.size(); ++c) {
+        if (hist[c]) os << c << '\t' << hist[c] << '\n';
+      }
+    }
     std::ostringstream source;
     source << std::defaultfloat;
     if (param.coverage_set) {
       cnn_diploid_coverage = static_cast<float>(param.coverage);
       cnn_haploid_coverage = param.coverage / 2.0f;
       source << "--coverage";
-      if (peaks.diploid > 0) {
-        source << "; k-mer histogram peaks " << peaks.diploid << ", "
-               << peaks.haploid;
-      }
-    } else if (peaks.diploid > 0) {
-      cnn_diploid_coverage = peaks.diploid;
-      cnn_haploid_coverage = peaks.haploid;
-      source << "k-mer histogram peaks";
+    } else if (base_diploid > 0) {
+      cnn_diploid_coverage = base_diploid;
+      cnn_haploid_coverage = base_diploid / 2.0f;
+      source << "estimated from the k-mer counts";
     } else {
       source << "defaults, no k-mer histogram";
+    }
+    if (peaks.diploid > 0) {
+      source << "; k-mer peaks " << peaks.diploid << ", " << peaks.haploid
+             << " past the trough at " << peaks.trough << ", "
+             << std::setprecision(3) << 100 * error_free
+             << "% of k-mer instances solid, base coverage "
+             << std::setprecision(4) << base_diploid;
     }
     std::cerr << "[raven::] CNN coverage inputs: diploid " << std::defaultfloat
               << cnn_diploid_coverage
               << ", haploid " << cnn_haploid_coverage
               << " (" << source.str() << ") "
               << std::fixed << peak_timer.Stop() << "s" << std::endl;
+    std::cerr << "[raven::] HOR reads: >= " << std::defaultfloat << param.hor_percent
+              << "% of solid k-mers (counts >= " << solid_count << ") with counts > "
+              << hor_count << (param.hor_count > 0 ? " (--hor-count)" : peaks.diploid > 0 ?
+                  " (1150x the diploid k-mer peak)" : " (default)");
+    if (compute_restored_features_) {
+      std::cerr << "; repeat windows: most k-mers with counts > " << repeat_count;
+    }
+    std::cerr << std::endl;
   }
 
   // One minimizer index over all reads, and every read mapped against it once
@@ -3188,6 +3767,26 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
 
   // ---- sketch every read first: mapping computes features from the k-mer
   //      types of both reads of an overlap ----
+  if (!param.cnn_classes_path.empty()) {
+    given_classes = LoadWindowClasses(param.cnn_classes_path, sequences);
+  }
+  if (!param.dump_cnn_path.empty()) {
+    cnn_dump = std::fopen(param.dump_cnn_path.c_str(), "wb");
+    if (cnn_dump == nullptr) {
+      std::cerr << "[raven::] error: cannot write --dump-cnn "
+                << param.dump_cnn_path << std::endl;
+      std::exit(1);
+    }
+    // header: magic, k, CNN window, its global inputs
+    const char magic[8] = {'D', 'C', 'N', 'N', 'v', '1', 0, 0};
+    const std::uint32_t k = param.kmer_len, window = 10;
+    const float g[2] = {cnn_diploid_coverage, cnn_haploid_coverage};
+    std::fwrite(magic, 1, 8, cnn_dump);
+    std::fwrite(&k, 4, 1, cnn_dump);
+    std::fwrite(&window, 4, 1, cnn_dump);
+    std::fwrite(g, 4, 2, cnn_dump);
+  }
+
   timer.Start();
   std::cerr << "Starting sketching" << std::endl;
   {
@@ -3203,6 +3802,26 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   std::cerr << "[raven::Graph::Construct] sketched sequences "
             << std::fixed << timer.Stop() << "s"
             << std::endl;
+  if (cnn_dump) {
+    if (std::fclose(cnn_dump) != 0) {
+      std::cerr << "[raven::] error: cannot close --dump-cnn "
+                << param.dump_cnn_path << std::endl;
+      std::exit(1);
+    }
+    cnn_dump = nullptr;
+    std::cerr << "[raven::] --dump-cnn: " << cnn_dump_reads << " reads to "
+              << param.dump_cnn_path << std::endl;
+  }
+  if (!given_classes.empty()) {
+    std::cerr << "[raven::] --cnn-classes: used for " << given_used.load()
+              << " reads, CNN for " << given_fallback.load()
+              << " (no classes or another window count)" << std::endl;
+    std::vector<std::vector<std::uint8_t>>().swap(given_classes);
+  }
+  if (param.stop_after_sketch) {
+    std::cerr << "[raven::] --stop-after-sketch: done" << std::endl;
+    ExitWithoutTeardown();
+  }
 
   graph_.PrintPiles();
 
@@ -3296,7 +3915,24 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
           for (auto &jt : batch) {
             if (tracking_containment) {
               extended_overlap reversed = feature_overlap_reverse(jt);
-              StoreCorrectionCandidate(ToCorrectionCandidate(std::move(jt)), sequences);
+              correction_candidate fwd = ToCorrectionCandidate(std::move(jt));
+              if (candidate_dump_) {
+                const auto &c = fwd;
+                const std::uint32_t type = overlap_type_extended(
+                    c, graph_, sequences[c.lhs_id]->inflated_len,
+                    sequences[c.rhs_id]->inflated_len);
+                *candidate_dump_
+                    << c.lhs_id << '\t' << c.rhs_id << '\t' << (c.strand ? '+' : '-')
+                    << '\t' << c.lhs_begin << '\t' << c.lhs_end << '\t' << c.rhs_begin
+                    << '\t' << c.rhs_end << '\t' << c.lhs_begin_original << '\t'
+                    << c.lhs_end_original << '\t' << c.rhs_begin_original << '\t'
+                    << c.rhs_end_original << '\t' << c.score << '\t'
+                    << static_cast<int>(c.classification_label) << '\t' << type << '\t'
+                    << c.jaccard_index << '\t' << c.lhs_hap << '\t' << c.rhs_hap << '\t'
+                    << c.diploid_jaccard_full_overlap << '\t' << c.q_hor << '\t'
+                    << c.t_hor << '\t' << NohapContainmentVote(c) << '\n';
+              }
+              StoreCorrectionCandidate(std::move(fwd), sequences);
               StoreCorrectionCandidate(ToCorrectionCandidate(std::move(reversed)), sequences);
               continue;
             }
@@ -3762,8 +4398,11 @@ std::uint32_t Graph_Constructor::ApplyContainmentPass1(
 
   SetCategory(ext_ovlp, overlapCategory::None);
 
-  if (ext_ovlp.classification_label != 1 &&
-      ext_ovlp.classification_label != 2) {
+  // with --nohap-containment, an overlap without haploid signal acts as a
+  // strong one here (its label is kept for everything else)
+  const bool strong =
+      ext_ovlp.classification_label == 1 || NohapContainmentVote(ext_ovlp);
+  if (!strong && ext_ovlp.classification_label != 2) {
     return -1;
   }
 
@@ -3779,14 +4418,15 @@ std::uint32_t Graph_Constructor::ApplyContainmentPass1(
   ext_ovlp.graph_overlap_type =
       static_cast<decltype(ext_ovlp.graph_overlap_type)>(type);
 
-  if (ext_ovlp.classification_label == 2) {
-    // HOR overlap — never mark as contained, always backbone
+  if (!strong) {
+    // label 2 (HOR / no haploid signal) — never mark as contained, always
+    // backbone
     SetCategory(ext_ovlp, overlapCategory::Backbone);
     graph_.piles_[lhs_id]->set_backbone();
     graph_.piles_[rhs_id]->set_backbone();
     return -1;
   }
-  // label == 1 — vote-based containment logic (votes are read by mapping
+  // strong — vote-based containment logic (votes are read by mapping
   // workers while the main thread adds them)
   if (type == 1) {
     __atomic_fetch_add(&containment_votes[lhs_id], 1U, __ATOMIC_RELAXED);
@@ -3816,7 +4456,12 @@ void Graph_Constructor::StoreCorrectionCandidate(
     std::vector<correction_candidate>().swap(correction_candidates_[voted]);
   }
   const std::uint32_t pile = candidate.lhs_id;
+  has_candidate_[pile] = true;
   if (containment_votes_[pile] >= containment_threshold_) {
+    return;
+  }
+  // with --target-reads, only those reads' piles are selected and aligned
+  if (!target_mask_.empty() && !target_mask_[pile]) {
     return;
   }
   if (candidate_spill_) {

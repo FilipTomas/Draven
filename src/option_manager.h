@@ -20,6 +20,16 @@ struct Program_Parameters {
   double freq = 1000;
   std::uint32_t coverage = 50;  // diploid (both haplotypes)
   bool coverage_set = false;  // --coverage given: also the CNN's inputs
+  // k-mer count above which a k-mer counts toward a read's HOR flag; 0:
+  // 1150x the diploid k-mer peak (30000 without counts)
+  double hor_count = 0;
+  // a read is a HOR read if at least this percent of its solid k-mers
+  // (counts past the error trough) are over hor_count
+  double hor_percent = 30;
+  // > 0: an overlap with no haploid signal in a read (not between two HOR
+  // reads) votes for containment like a strong one when its diploid Jaccard
+  // is over this (0: off)
+  double nohap_containment = 0;
   bool hpc = false;
   bool minimizers = false;
   bool no_fuse = false;  // force the un-fused 3-pass FastK path (benchmarking)
@@ -54,6 +64,31 @@ struct Program_Parameters {
   bool rf_require_full_window = true;
   // write every candidate's probability and selection to rf_selection.tsv
   bool dump_rf_scores = false;
+  // if > 0, also write the overlaps among the top rf_sub_top_k of a window
+  // (a subset of the top rf_top_k) to correction.top<rf_sub_top_k>.paf
+  std::uint32_t rf_sub_top_k = 0;
+  // if set, a file of read names, one per line: only these reads are
+  // corrected (their overlaps selected, aligned and written); mapping,
+  // containment and backbone marks still use every read
+  std::string target_reads_path = "";
+  // if set, a file of read names, one per line: k-mers are counted over every
+  // read, then only these reads are kept (sketched, mapped, corrected); the
+  // CNN still sees whole-dataset k-mer counts
+  std::string keep_reads_path = "";
+  // if set, write every sketched read's CNN inputs and classes to this file
+  // (format in scripts/cnn_eval/cnn_dump.py)
+  std::string dump_cnn_path = "";
+  // stop right after sketching (with --dump-cnn: the CNN classes only)
+  bool stop_after_sketch = false;
+  // stop once containment is resolved (reads' correction status known)
+  bool stop_after_containment = false;
+  // if set, write every candidate overlap as mapping stores it (once per
+  // pair, before containment frees piles) to <prefix>.candidates.tsv, and
+  // each read's correction status to <prefix>.reads.tsv
+  std::string dump_candidates_prefix = "";
+  // if set, window classes per read (format at LoadWindowClasses) used
+  // instead of the CNN's, e.g. truth classes for an oracle run
+  std::string cnn_classes_path = "";
   // keep ram's chain anchors ~this many bp apart and align correction
   // overlaps piecewise between them (0: one global alignment per overlap)
   std::uint32_t anchor_spacing = 500;

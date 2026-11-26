@@ -107,6 +107,8 @@ struct extended_overlap {
   // overlap, thinned to ~--anchor-spacing apart, increasing lhs; used to
   // align between anchors instead of one global alignment
   std::vector<std::pair<std::uint32_t, std::uint32_t>> anchors;
+  // also among the top --rf-sub-top-k of a window (written to a second PAF)
+  bool rf_sub_selected = false;
 };
 
 

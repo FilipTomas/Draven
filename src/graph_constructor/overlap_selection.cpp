@@ -197,9 +197,10 @@ void RandomForest::Load(const std::string& path) {
 
   std::string tag;
   int version = 0;
-  if (!(in >> tag >> version) || tag != "DRAVEN_RF" || version != 1) {
-    fail("not a DRAVEN_RF 1 file (export with scripts/export_rf_model.py)");
+  if (!(in >> tag >> version) || tag != "DRAVEN_RF" || version < 1 || version > 4) {
+    fail("not a DRAVEN_RF 1 to 4 file (export with scripts/export_rf_model.py)");
   }
+  version_ = version;
 
   std::size_t n_features = 0;
   if (!(in >> tag >> n_features) || tag != "n_features") fail("bad header");
@@ -265,9 +266,15 @@ std::vector<bool> SelectWindowTopK(
     std::uint32_t target_length,
     std::uint32_t window_size,
     std::uint32_t top_k,
-    bool require_full_window) {
+    bool require_full_window,
+    std::uint32_t sub_k,
+    std::vector<bool>* sub_selected) {
   std::vector<bool> selected(pile.size(), false);
+  if (sub_selected) sub_selected->assign(pile.size(), false);
   if (window_size == 0 || top_k == 0) return selected;
+  auto by_probability = [&](std::size_t a, std::size_t b) {
+    return probabilities[a] > probabilities[b];
+  };
 
   const std::uint64_t n_windows =
       (static_cast<std::uint64_t>(target_length) + window_size - 1) / window_size;
@@ -289,12 +296,20 @@ std::vector<bool> SelectWindowTopK(
 
     if (eligible.size() > top_k) {
       std::nth_element(eligible.begin(), eligible.begin() + (top_k - 1),
-                       eligible.end(), [&](std::size_t a, std::size_t b) {
-                         return probabilities[a] > probabilities[b];
-                       });
+                       eligible.end(), by_probability);
       eligible.resize(top_k);
     }
     for (std::size_t i : eligible) selected[i] = true;
+
+    // the window's top sub_k are among its top_k
+    if (sub_selected && sub_k > 0) {
+      if (eligible.size() > sub_k) {
+        std::nth_element(eligible.begin(), eligible.begin() + (sub_k - 1),
+                         eligible.end(), by_probability);
+        eligible.resize(sub_k);
+      }
+      for (std::size_t i : eligible) (*sub_selected)[i] = true;
+    }
   }
 
   return selected;

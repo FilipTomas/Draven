@@ -7,7 +7,8 @@
 #include <algorithm>
 
 enum program_opt {
-  opt_error_corrected_reads,
+  // above every char, so no value equals a short option's
+  opt_error_corrected_reads = 256,
   opt_herro_snps,
   opt_split,
   opt_graphical_fragment_assembly,
@@ -34,6 +35,9 @@ enum program_opt {
   opt_gap_size,
   opt_fraction,
   opt_coverage,
+  opt_hor_count,
+  opt_hor_percent,
+  opt_nohap_containment,
   opt_minimizers,
   opt_no_fuse,
   opt_internal_count,
@@ -48,6 +52,14 @@ enum program_opt {
   opt_rf_top_k,
   opt_rf_any_overlap,
   opt_dump_rf_scores,
+  opt_rf_sub_top_k,
+  opt_target_reads,
+  opt_keep_reads,
+  opt_dump_cnn,
+  opt_stop_after_sketch,
+  opt_dump_candidates,
+  opt_stop_after_containment,
+  opt_cnn_classes,
   opt_anchor_spacing,
   opt_seed_spacing,
   opt_max_edit_rate,
@@ -98,6 +110,9 @@ static struct option options[] = {
     {"gap_size", required_argument, nullptr, opt_gap_size},
     {"fraction", required_argument, nullptr, opt_fraction},
     {"coverage", required_argument, nullptr, opt_coverage},
+    {"hor-count", required_argument, nullptr, opt_hor_count},
+    {"hor-percent", required_argument, nullptr, opt_hor_percent},
+    {"nohap-containment", required_argument, nullptr, opt_nohap_containment},
     {"minimizers", no_argument, nullptr, opt_minimizers},
     {"no-fuse", no_argument, nullptr, opt_no_fuse},
     {"internal-count", no_argument, nullptr, opt_internal_count},
@@ -112,6 +127,14 @@ static struct option options[] = {
     {"rf-top-k", required_argument, nullptr, opt_rf_top_k},
     {"rf-any-overlap", no_argument, nullptr, opt_rf_any_overlap},
     {"dump-rf-scores", no_argument, nullptr, opt_dump_rf_scores},
+    {"rf-sub-top-k", required_argument, nullptr, opt_rf_sub_top_k},
+    {"target-reads", required_argument, nullptr, opt_target_reads},
+    {"keep-reads", required_argument, nullptr, opt_keep_reads},
+    {"dump-cnn", required_argument, nullptr, opt_dump_cnn},
+    {"stop-after-sketch", no_argument, nullptr, opt_stop_after_sketch},
+    {"dump-candidates", required_argument, nullptr, opt_dump_candidates},
+    {"stop-after-containment", no_argument, nullptr, opt_stop_after_containment},
+    {"cnn-classes", required_argument, nullptr, opt_cnn_classes},
     {"anchor-spacing", required_argument, nullptr, opt_anchor_spacing},
     {"seed-spacing", required_argument, nullptr, opt_seed_spacing},
     {"max-edit-rate", required_argument, nullptr, opt_max_edit_rate},
@@ -213,8 +236,24 @@ void Help() {
             "      default: 50\n"
             "      diploid sequencing coverage (both haplotypes). Given\n"
             "      explicitly, it also sets the CNN's coverage inputs (diploid\n"
-            "      this, haploid half of it); otherwise those come from the\n"
-            "      k-mer histogram peaks\n"
+            "      this, haploid half of it); otherwise those are estimated from\n"
+            "      the k-mer counts (diploid k-mer peak / fraction of the reads'\n"
+            "      k-mer instances that are solid)\n"
+            "    --hor-count <float>\n"
+            "      default: 0\n"
+            "      count over which a k-mer counts toward the HOR flag; 0: 1150x\n"
+            "      the diploid k-mer peak (30000 without k-mer counts)\n"
+            "    --hor-percent <float>\n"
+            "      default: 30\n"
+            "      a read is a HOR (satellite) read if at least this percent of\n"
+            "      its solid k-mers (counts past the error trough) are over the\n"
+            "      HOR count\n"
+            "    --nohap-containment <float>\n"
+            "      default: 0 (off)\n"
+            "      a containment overlap with no haploid signal in one of its\n"
+            "      reads (and not between two HOR reads) votes for containment\n"
+            "      like a strong one if its diploid Jaccard is over this; the\n"
+            "      overlap keeps its label\n"
             "    --no-fuse\n"
             "      default: false\n"
             "      use the un-fused 3-pass FastK path (sketch, index, map done\n"
@@ -247,7 +286,8 @@ void Help() {
             "    --dump-overlaps-only\n"
             "      default: false\n"
             "      dump pre-alignment backbone correction overlaps with features\n"
-            "      and stop, skipping the alignment step (debugging)\n"
+            "      and stop, skipping the alignment step (debugging); computes\n"
+            "      every feature, also those only DRAVEN_RF 2-4 models use\n"
             "    --dump-all-overlaps\n"
             "      default: false\n"
             "      dump EVERY raw ram overlap fragment (no dedup/merge/features/\n"
@@ -271,6 +311,32 @@ void Help() {
             "      default: false\n"
             "      write every candidate's probability and selection to\n"
             "      rf_selection.tsv\n"
+            "    --rf-sub-top-k <int>\n"
+            "      default: 0\n"
+            "      also write the overlaps among the top <int> of a window (a\n"
+            "      subset of the --rf-top-k ones, aligned once) to\n"
+            "      correction.top<int>.paf\n"
+            "    --target-reads <string>\n"
+            "      file of read names, one per line: correct only these reads\n"
+            "      (select, align and write only their overlaps); mapping,\n"
+            "      containment and backbone marks still use every read\n"
+            "    --keep-reads <string>\n"
+            "      file of read names, one per line: count k-mers over every\n"
+            "      read, then keep only these reads (the CNN still sees the\n"
+            "      whole dataset's k-mer counts)\n"
+            "    --dump-cnn <string>\n"
+            "      write each read's CNN inputs and classes to this file\n"
+            "    --stop-after-sketch\n"
+            "      stop after sketching (k-mer counts and CNN classes)\n"
+            "    --dump-candidates <string>\n"
+            "      write every candidate overlap (label, containment type) to\n"
+            "      <string>.candidates.tsv and each read's status to\n"
+            "      <string>.reads.tsv\n"
+            "    --stop-after-containment\n"
+            "      stop once contained reads are resolved\n"
+            "    --cnn-classes <string>\n"
+            "      window classes per read to use instead of the CNN's\n"
+            "      (e.g. truth classes for an oracle run)\n"
             "    --anchor-spacing <int>\n"
             "      default: 500\n"
             "      align correction overlaps piecewise between minimizer anchors\n"
@@ -466,6 +532,15 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         param.coverage = std::atoi(optarg);
         param.coverage_set = true;
         break;
+      case opt_hor_count:
+        param.hor_count = std::atof(optarg);
+        break;
+      case opt_hor_percent:
+        param.hor_percent = std::atof(optarg);
+        break;
+      case opt_nohap_containment:
+        param.nohap_containment = std::atof(optarg);
+        break;
       case opt_minimizers:
         param.minimizers = true;
         break;
@@ -507,6 +582,30 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         break;
       case opt_dump_rf_scores:
         param.dump_rf_scores = true;
+        break;
+      case opt_rf_sub_top_k:
+        param.rf_sub_top_k = std::atoi(optarg);
+        break;
+      case opt_target_reads:
+        param.target_reads_path = optarg;
+        break;
+      case opt_keep_reads:
+        param.keep_reads_path = optarg;
+        break;
+      case opt_dump_cnn:
+        param.dump_cnn_path = optarg;
+        break;
+      case opt_stop_after_sketch:
+        param.stop_after_sketch = true;
+        break;
+      case opt_dump_candidates:
+        param.dump_candidates_prefix = optarg;
+        break;
+      case opt_stop_after_containment:
+        param.stop_after_containment = true;
+        break;
+      case opt_cnn_classes:
+        param.cnn_classes_path = optarg;
         break;
       case opt_anchor_spacing:
         param.anchor_spacing = std::atoi(optarg);
@@ -588,6 +687,23 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
   if (!param.spill_dir.empty() && !std::filesystem::is_directory(param.spill_dir)) {
     std::cerr << "[raven::] error: --spill-dir " << param.spill_dir
               << " is not a directory!" << std::endl;
+    return 0;
+  }
+  if (!param.target_reads_path.empty() &&
+      !std::filesystem::is_regular_file(param.target_reads_path)) {
+    std::cerr << "[raven::] error: --target-reads " << param.target_reads_path
+              << " is not a file!" << std::endl;
+    return 0;
+  }
+  if (!param.keep_reads_path.empty() &&
+      !std::filesystem::is_regular_file(param.keep_reads_path)) {
+    std::cerr << "[raven::] error: --keep-reads " << param.keep_reads_path
+              << " is not a file!" << std::endl;
+    return 0;
+  }
+  if (!param.keep_reads_path.empty() && !param.internal_count) {
+    std::cerr << "[raven::] error: --keep-reads needs --internal-count"
+              << std::endl;
     return 0;
   }
 
