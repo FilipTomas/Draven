@@ -252,6 +252,9 @@ void ResolveContainedReads(std::vector<std::unique_ptr<biosoup::NucleicAcid>>& s
            !(o.lhs_hap > 0.0005 && o.rhs_hap > 0.0005) &&
            o.diploid_jaccard_full_overlap > nohap_containment_;
   }
+  // --left-align-gaps, --trim-alignment-ends (AlignCorrectionOverlaps)
+  bool left_align_gaps_ = false;
+  bool trim_alignment_ends_ = false;
   // --nohap-max-multicopy (< 0: off)
   float nohap_max_multicopy_ = -1.f;
   // Whether a NohapContainmentVote overlap of this type (overlap_type_extended:

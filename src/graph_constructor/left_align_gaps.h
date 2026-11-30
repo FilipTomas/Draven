@@ -74,22 +74,42 @@ inline std::uint64_t LeftAlignGaps(const char *q, const char *t, std::vector<cha
     }
     const std::size_t len = e - c;
     // a D run deletes t[ti, ti + len); an I run inserts q[qi, qi + len)
-    std::size_t s = c;
-    while (s > 1 && ops[s - 1] == 'M' &&
-           (op == 'D' ? t[ti - 1] == t[ti + len - 1] : q[qi - 1] == q[qi + len - 1])) {
-      ops[s - 1] = op;
-      ops[s - 1 + len] = 'M';
-      --s;
-      --qi;
-      --ti;
-      ++moved;
+    std::size_t s = c, len_run = len;
+    while (true) {
+      while (s > 1 && ops[s - 1] == 'M' &&
+             (op == 'D' ? t[ti - 1] == t[ti + len_run - 1]
+                        : q[qi - 1] == q[qi + len_run - 1])) {
+        ops[s - 1] = op;
+        ops[s - 1 + len_run] = 'M';
+        --s;
+        --qi;
+        --ti;
+        ++moved;
+      }
+      // reached an earlier run of the same kind: the merged run may slide
+      // further (otherwise a second pass would still move it)
+      if (s == 0 || ops[s - 1] != op) {
+        break;
+      }
+      std::size_t p = s;
+      while (p > 0 && ops[p - 1] == op) {
+        --p;
+      }
+      const std::size_t prev = s - p;
+      if (op == 'D') {
+        ti -= prev;
+      } else {
+        qi -= prev;
+      }
+      s = p;
+      len_run += prev;
     }
-    // continue at the first column after the (moved) run
-    c = s + len;
+    // continue at the first column after the (moved, maybe merged) run
+    c = s + len_run;
     if (op == 'D') {
-      ti += len;
+      ti += len_run;
     } else {
-      qi += len;
+      qi += len_run;
     }
   }
   return moved;

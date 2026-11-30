@@ -30,6 +30,7 @@
 #include "extended_overlap.h"
 #include "overlap_helpers.h"
 #include "annotation_helpers.h"
+#include "left_align_gaps.h"
 #include "ram_overlap.h"
 #include "overlap_selection.h"
 #include "catboost_model.hpp"
@@ -1451,6 +1452,96 @@ void Graph_Constructor::LoadOverlapsAndAlign(
                           param.early_reject, pile_aligned);
 }
 
+// --left-align-gaps / --trim-alignment-ends on one correction alignment, in
+// edlib orientation (lhs = backbone segment, rhs = support segment,
+// reverse-complemented for '-'; I consumes lhs, D consumes rhs). Moves the
+// gaps left and/or keeps the best-scoring stretch, then updates the CIGAR,
+// matches, block length, edit distance and the overlap's coordinates.
+// *moved: gap columns moved; *trimmed: backbone bases dropped at the ends.
+// Returns false if trimming finds no positive-scoring stretch.
+static bool RefineCorrectionAlignment(const std::string &lhs, const std::string &rhs,
+                                      extended_overlap &ovlp, bool left_align, bool trim,
+                                      std::uint64_t *moved, std::uint64_t *trimmed) {
+  auto &aln = ovlp.edlib_alignment;
+  thread_local std::vector<char> all;
+  thread_local std::vector<char> ops;
+  *moved = *trimmed = 0;
+  if (!ExpandCigar(aln.cigar.data(), aln.cigar.size(), all)) {
+    return false;
+  }
+  // terminal gaps first (as trim_terminal_gaps does), so the steps below see
+  // the alignment its PAF record would hold
+  std::size_t a = 0, b = all.size();
+  std::uint32_t l_head = 0, l_tail = 0, r_head = 0, r_tail = 0;
+  while (a < b && all[a] != 'M') {
+    (all[a] == 'I' ? l_head : r_head) += 1;
+    ++a;
+  }
+  while (b > a && all[b - 1] != 'M') {
+    (all[b - 1] == 'I' ? l_tail : r_tail) += 1;
+    --b;
+  }
+  if (a == b) {
+    return false;
+  }
+  ops.assign(all.begin() + a, all.begin() + b);
+  const char *l = lhs.data() + l_head;
+  const char *r = rhs.data() + r_head;
+  if (left_align) {
+    *moved = LeftAlignGaps(l, r, ops);
+  }
+  std::size_t first = 0, last = ops.size();
+  if (trim && BestScoringStretch(l, r, ops, &first, &last) <= 0) {
+    return false;
+  }
+  // bases of each segment before `first` (head) and from `last` (tail),
+  // added to the terminal gaps, and the kept stretch's matches and edits
+  std::uint32_t li = 0, ri = 0;
+  std::uint64_t matches = 0, edits = 0;
+  const std::uint32_t l_gap_head = l_head, l_gap_tail = l_tail;
+  for (std::size_t c = 0; c < ops.size(); ++c) {
+    const char op = ops[c];
+    const bool head = c < first, tail = c >= last;
+    if (!head && !tail) {
+      if (op == 'M') {
+        (l[li] == r[ri] ? matches : edits) += 1;
+      } else {
+        edits += 1;
+      }
+    }
+    if (op != 'D') {
+      l_head += head;
+      l_tail += tail;
+      ++li;
+    }
+    if (op != 'I') {
+      r_head += head;
+      r_tail += tail;
+      ++ri;
+    }
+  }
+  auto &o = ovlp.overlap;
+  o.lhs_begin += l_head;
+  o.lhs_end -= l_tail;
+  if (o.strand) {
+    o.rhs_begin += r_head;
+    o.rhs_end -= r_tail;
+  } else {  // the aligned support is reverse-complemented
+    o.rhs_end -= r_head;
+    o.rhs_begin += r_tail;
+  }
+  // backbone bases the trimming dropped (terminal gaps would go anyway)
+  *trimmed = l_head + l_tail - l_gap_head - l_gap_tail;
+  if (first > 0 || last < ops.size()) {
+    std::vector<char>(ops.begin() + first, ops.begin() + last).swap(ops);
+  }
+  aln.cigar = CompressCigar(ops);
+  aln.matches = matches;
+  aln.block_length = static_cast<decltype(aln.block_length)>(ops.size());
+  aln.edit_distance = static_cast<decltype(aln.edit_distance)>(edits);
+  return true;
+}
+
 void Graph_Constructor::AlignCorrectionOverlaps(
     std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
     std::vector<std::vector<extended_overlap>> &extended_overlaps,
@@ -1850,6 +1941,12 @@ void Graph_Constructor::AlignCorrectionOverlaps(
   std::atomic<std::uint64_t> seed_anchors_added{0};
   std::atomic<std::uint64_t> over_edit_cap{0};
   std::atomic<std::uint64_t> over_edit_cap_early{0};
+  // --left-align-gaps / --trim-alignment-ends
+  std::atomic<std::uint64_t> gap_columns_moved{0};
+  std::atomic<std::uint64_t> ends_trimmed{0};
+  std::atomic<std::uint64_t> end_bases_trimmed{0};
+  std::atomic<std::uint64_t> aligned_bases{0};
+  std::atomic<std::uint64_t> nothing_scored{0};
   std::atomic<std::uint64_t> aligned{0};
   std::atomic<std::uint64_t> rejected{0};
 
@@ -2011,6 +2108,23 @@ void Graph_Constructor::AlignCorrectionOverlaps(
         over_edit_cap += 1;
       }
 
+      // --left-align-gaps / --trim-alignment-ends: place and end the
+      // alignment as minimap2 does (HERRO was trained on its alignments)
+      if ((left_align_gaps_ || trim_alignment_ends_) &&
+          !overlap.edlib_alignment.cigar.empty()) {
+        std::uint64_t moved = 0, trimmed = 0;
+        aligned_bases += lhs.size();
+        if (!RefineCorrectionAlignment(lhs, rhs, overlap, left_align_gaps_,
+                                       trim_alignment_ends_, &moved, &trimmed)) {
+          nothing_scored += 1;
+          overlap.correction_overlap = false;
+          continue;
+        }
+        gap_columns_moved += moved;
+        ends_trimmed += trimmed > 0;
+        end_bases_trimmed += trimmed;
+      }
+
 
       // ====================================================================
       // REMOVE TERMINAL I/D
@@ -2117,6 +2231,16 @@ void Graph_Constructor::AlignCorrectionOverlaps(
       << seed_anchors_added << " seed anchors added "
       << std::fixed << timer.Stop() << "s"
       << std::endl;
+  if (left_align_gaps_ || trim_alignment_ends_) {
+    std::cerr << "[raven::LoadAndAlign] --left-align-gaps: " << gap_columns_moved
+              << " gap columns moved; --trim-alignment-ends: " << ends_trimmed
+              << " alignments trimmed, " << end_bases_trimmed << " of "
+              << aligned_bases << " target bases ("
+              << std::setprecision(3)
+              << 100.0 * end_bases_trimmed / std::max<std::uint64_t>(1, aligned_bases)
+              << "%), " << nothing_scored << " dropped (no positive stretch)"
+              << std::endl;
+  }
 }
 
 void Graph_Constructor::ConstructOverlapsForCorrection(std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
@@ -2143,6 +2267,8 @@ void Graph_Constructor::ConstructOverlapsForCorrection(std::vector<std::unique_p
     containment_threshold_ = 3;
     nohap_containment_ = static_cast<float>(param.nohap_containment);
     nohap_max_multicopy_ = static_cast<float>(param.nohap_max_multicopy);
+    left_align_gaps_ = param.left_align_gaps;
+    trim_alignment_ends_ = param.trim_alignment_ends;
     if (nohap_containment_ > 0.f) {
       std::cerr << "[raven::] --nohap-containment: overlaps without haploid "
                    "signal vote for containment if diploid Jaccard > "

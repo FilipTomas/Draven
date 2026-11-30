@@ -34,6 +34,12 @@ struct Program_Parameters {
   // only if at most this fraction of the read's solid k-mers are multi-copy
   // (counts 1.5-10x the diploid k-mer peak: segmental duplications) (< 0: off)
   double nohap_max_multicopy = -1;
+  // correction alignments: move indels to their leftmost equal-score
+  // position (minimap2's convention, which HERRO was trained on)
+  bool left_align_gaps = false;
+  // correction alignments: keep the best-scoring stretch under minimap2's
+  // ONT scores, dropping low-identity ends of the end-to-end alignment
+  bool trim_alignment_ends = false;
   bool hpc = false;
   bool minimizers = false;
   bool no_fuse = false;  // force the un-fused 3-pass FastK path (benchmarking)
