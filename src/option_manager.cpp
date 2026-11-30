@@ -38,6 +38,7 @@ enum program_opt {
   opt_hor_count,
   opt_hor_percent,
   opt_nohap_containment,
+  opt_nohap_max_multicopy,
   opt_minimizers,
   opt_no_fuse,
   opt_internal_count,
@@ -113,6 +114,7 @@ static struct option options[] = {
     {"hor-count", required_argument, nullptr, opt_hor_count},
     {"hor-percent", required_argument, nullptr, opt_hor_percent},
     {"nohap-containment", required_argument, nullptr, opt_nohap_containment},
+    {"nohap-max-multicopy", required_argument, nullptr, opt_nohap_max_multicopy},
     {"minimizers", no_argument, nullptr, opt_minimizers},
     {"no-fuse", no_argument, nullptr, opt_no_fuse},
     {"internal-count", no_argument, nullptr, opt_internal_count},
@@ -254,6 +256,12 @@ void Help() {
             "      reads (and not between two HOR reads) votes for containment\n"
             "      like a strong one if its diploid Jaccard is over this; the\n"
             "      overlap keeps its label\n"
+            "    --nohap-max-multicopy <float>\n"
+            "      default: off\n"
+            "      with --nohap-containment, such an overlap votes for containing\n"
+            "      a read only if at most this fraction of the read's solid k-mers\n"
+            "      are multi-copy (counts 1.5-10x the diploid k-mer peak), so reads\n"
+            "      from segmental duplications are not contained by a paralog\n"
             "    --no-fuse\n"
             "      default: false\n"
             "      use the un-fused 3-pass FastK path (sketch, index, map done\n"
@@ -540,6 +548,9 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         break;
       case opt_nohap_containment:
         param.nohap_containment = std::atof(optarg);
+        break;
+      case opt_nohap_max_multicopy:
+        param.nohap_max_multicopy = std::atof(optarg);
         break;
       case opt_minimizers:
         param.minimizers = true;

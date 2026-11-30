@@ -30,6 +30,10 @@ struct Program_Parameters {
   // reads) votes for containment like a strong one when its diploid Jaccard
   // is over this (0: off)
   double nohap_containment = 0;
+  // >= 0: with nohap_containment, such an overlap votes for containing a read
+  // only if at most this fraction of the read's solid k-mers are multi-copy
+  // (counts 1.5-10x the diploid k-mer peak: segmental duplications) (< 0: off)
+  double nohap_max_multicopy = -1;
   bool hpc = false;
   bool minimizers = false;
   bool no_fuse = false;  // force the un-fused 3-pass FastK path (benchmarking)

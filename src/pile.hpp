@@ -39,6 +39,16 @@ namespace raven {
 
     ~Pile() = default;
 
+    // Heap bytes of the per-read arrays (by capacity), for memory profiling.
+    std::uint64_t heap_bytes() const {
+      return data_.capacity() * sizeof(data_[0]) +
+             k_mer_ids_.capacity() * sizeof(k_mer_ids_[0]) + kmers_.capacity() / 8 +
+             kmer_types_.capacity() * sizeof(kmer_types_[0]) +
+             repeat_windows_.capacity() / 8 +
+             chimeric_regions_.capacity() * sizeof(chimeric_regions_[0]) +
+             repetitive_regions_.capacity() * sizeof(repetitive_regions_[0]);
+    }
+
     std::vector<std::uint16_t> get_data() const {
       return data_;
     }
@@ -174,6 +184,16 @@ namespace raven {
 
     void set_hor_percent(float p) {
       hor_percent_ = p;
+    }
+
+    // fraction of the read's solid k-mers that are multi-copy (segmental
+    // duplication-like counts), set at sketching
+    float get_multicopy() const {
+      return multicopy_;
+    }
+
+    void set_multicopy(float f) {
+      multicopy_ = f;
     }
 
     // one type per k-mer position
@@ -321,6 +341,7 @@ namespace raven {
     bool is_repetitive_;
     bool is_hor_;
     float hor_percent_ = 0.f;
+    float multicopy_ = 0.f;
     std::vector<std::uint16_t> data_;
     std::vector<std::uint64_t> k_mer_ids_;
     std::vector<bool> kmers_;

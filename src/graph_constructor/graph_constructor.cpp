@@ -631,6 +631,70 @@ static void ReleaseFreedMemory(const char *stage) {
             << timer.Stop() << "s" << std::endl;
 }
 
+void Graph_Constructor::LogMemoryBreakdown(
+    const char *stage,
+    const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
+    const ram::MinimizerEngine &engine,
+    std::initializer_list<const ram::KmerCounter *> counters,
+    std::uint64_t unique_kmer_bits) const {
+  std::uint64_t bases = 0, qualities = 0, names = 0;
+  for (const auto &it : sequences) {
+    bases += sizeof(*it) + it->deflated_data.capacity() * sizeof(std::uint64_t);
+    qualities += it->quality.capacity();
+    // past the string's in-place buffer
+    names += it->name.capacity() > 15 ? it->name.capacity() + 1 : 0;
+  }
+  bases += sequences.capacity() * sizeof(sequences[0]);
+  std::uint64_t piles = graph_.piles_.capacity() * sizeof(graph_.piles_[0]);
+  for (const auto &it : graph_.piles_) {
+    if (it) {
+      piles += sizeof(*it) + it->heap_bytes();
+    }
+  }
+  std::uint64_t counter_bytes = 0;
+  for (const auto *it : counters) {
+    if (it) {
+      counter_bytes += it->heap_bytes();
+    }
+  }
+  std::uint64_t candidates = correction_candidates_.capacity() *
+                             sizeof(correction_candidates_[0]);
+  for (const auto &pile : correction_candidates_) {
+    candidates += pile.capacity() * sizeof(correction_candidate);
+    for (const auto &it : pile) {
+      candidates += AnchorBytes(it);
+    }
+  }
+  const auto m = engine.GetMemoryUsage();
+  const double gb = 1024.0 * 1024.0 * 1024.0;
+  const double rss = ResidentGb();
+  const double counted =
+      (bases + qualities + names + piles + counter_bytes + candidates + m.index_table +
+       m.index_origins + m.read_minimizers + m.count_classes + m.kmer_counts +
+       unique_kmer_bits) / gb;
+  std::cerr << std::fixed << std::setprecision(1) << "[raven::] memory at " << stage
+            << " (GB, by capacity): RSS " << rss << " = reads " << bases / gb
+            << " + qualities " << qualities / gb << " + names " << names / gb
+            << " + piles " << piles / gb << " + k-mer counters " << counter_bytes / gb
+            << " + minimizer index " << (m.index_table + m.index_origins) / gb
+            << " (table " << m.index_table / gb << ", origins " << m.index_origins / gb
+            << ") + stored minimizers " << m.read_minimizers / gb
+            << " + count classes " << m.count_classes / gb
+            << " + count map " << m.kmer_counts / gb
+            << " + unique k-mer bits " << unique_kmer_bits / gb
+            << " + candidates in memory " << candidates / gb
+            << " + other (RSS minus the above) " << rss - counted << std::endl;
+}
+
+bool Graph_Constructor::NohapMulticopyOk(std::uint32_t type, std::uint32_t lhs_id,
+                                         std::uint32_t rhs_id) const {
+  if (nohap_max_multicopy_ < 0.f || (type != 1 && type != 2)) {
+    return true;
+  }
+  const std::uint32_t contained = type == 1 ? lhs_id : rhs_id;
+  return graph_.piles_[contained]->get_multicopy() <= nohap_max_multicopy_;
+}
+
 bool Graph_Constructor::IsCorrected(std::uint32_t i) const {
   return i < graph_.piles_.size() && graph_.piles_[i]->is_backbone() &&
          !graph_.piles_[i]->is_strong_contained() &&
@@ -681,7 +745,7 @@ void Graph_Constructor::LogCorrectionTargets(
   std::ofstream read_dump;
   if (!candidate_dump_prefix_.empty()) {
     read_dump.open(candidate_dump_prefix_ + ".reads.tsv");
-    read_dump << "id\tname\tlength\tstatus\tis_hor\thor_percent\n";
+    read_dump << "id\tname\tlength\tstatus\tis_hor\thor_percent\tmulticopy\n";
   }
   static const char *kStatusName[] = {"target", "contained", "weak_only",
                                       "no_candidates"};
@@ -696,7 +760,8 @@ void Graph_Constructor::LogCorrectionTargets(
     if (read_dump.is_open()) {
       read_dump << i << '\t' << sequences[i]->name << '\t'
                 << sequences[i]->inflated_len << '\t' << kStatusName[s] << '\t'
-                << pile->is_hor() << '\t' << pile->get_hor_percent() << '\n';
+                << pile->is_hor() << '\t' << pile->get_hor_percent() << '\t'
+                << pile->get_multicopy() << '\n';
     }
     if (s == kWeakOnly) {
       untargeted << sequences[i]->name << '\t' << sequences[i]->inflated_len
@@ -2077,10 +2142,17 @@ void Graph_Constructor::ConstructOverlapsForCorrection(std::vector<std::unique_p
     containment_votes_.assign(sequences.size(), 0);
     containment_threshold_ = 3;
     nohap_containment_ = static_cast<float>(param.nohap_containment);
+    nohap_max_multicopy_ = static_cast<float>(param.nohap_max_multicopy);
     if (nohap_containment_ > 0.f) {
       std::cerr << "[raven::] --nohap-containment: overlaps without haploid "
                    "signal vote for containment if diploid Jaccard > "
-                << std::defaultfloat << nohap_containment_ << std::endl;
+                << std::defaultfloat << nohap_containment_;
+      if (nohap_max_multicopy_ >= 0.f) {
+        std::cerr << ", not for containing a read with more than "
+                  << nohap_max_multicopy_ << " of its solid k-mers multi-copy "
+                     "(--nohap-max-multicopy)";
+      }
+      std::cerr << std::endl;
     }
     correction_candidates_.assign(sequences.size(), {});
     has_candidate_.assign(sequences.size(), false);
@@ -2103,11 +2175,12 @@ void Graph_Constructor::ConstructOverlapsForCorrection(std::vector<std::unique_p
       // to the read ends by the smaller overhang) and as found (_orig);
       // type: 1 lhs contained, 2 rhs contained, 3/4 dovetail; label: 1
       // strong, 2 HOR/backbone-only, 0 weak; nohap_vote: votes for
-      // containment as a strong one (--nohap-containment)
+      // containment as a strong one (--nohap-containment, after
+      // --nohap-max-multicopy); nohap_raw: the same before that filter
       *candidate_dump_ << "lhs\trhs\tstrand\tlhs_begin\tlhs_end\trhs_begin\trhs_end"
                           "\tlhs_begin_orig\tlhs_end_orig\trhs_begin_orig\trhs_end_orig"
                           "\tscore\tlabel\ttype\tjaccard\tlhs_hap\trhs_hap"
-                          "\tdip_jaccard\tq_hor\tt_hor\tnohap_vote\n";
+                          "\tdip_jaccard\tq_hor\tt_hor\tnohap_vote\tnohap_raw\n";
     }
   }
 
@@ -2748,6 +2821,13 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   // genome-wide counts, Alu/L1 k-mers put ordinary reads at 2-20%.
   float hor_count = param.hor_count > 0 ? static_cast<float>(param.hor_count) : 30000.f;
   float solid_count = 2.f;  // set below: the error trough
+  // Multi-copy k-mers (--nohap-max-multicopy): counts in [lo, hi), 1.5-10x
+  // the diploid k-mer peak (set below; --coverage is about twice the peak),
+  // i.e. a few copies per haplotype as in segmental duplications. Reads
+  // contained by a paralog under --nohap-containment have a median of ~58%
+  // of their solid k-mers there, other contained reads ~8% (HG002).
+  float multicopy_lo = 0.75f * param.coverage;
+  float multicopy_hi = 5.0f * param.coverage;
 
   // --cnn-classes: window classes per read given in a file (e.g. truth for
   // an oracle run); a read with none, or with another window count, runs
@@ -2826,13 +2906,15 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     }
 
     if (!sketch.empty()) {
-      std::size_t solid = 0, high = 0;
+      std::size_t solid = 0, high = 0, multi = 0;
       for (const float v : sketch) {
         solid += v >= solid_count;
         high += v > hor_count;
+        multi += v >= multicopy_lo && v < multicopy_hi;
       }
       const float hor_pct = solid > 0 ? 100.f * high / solid : 0.f;
       graph_.piles_[i]->set_hor_percent(hor_pct);
+      graph_.piles_[i]->set_multicopy(solid > 0 ? static_cast<float>(multi) / solid : 0.f);
       if (solid > 0 && hor_pct >= param.hor_percent) {
         graph_.piles_[i]->set_is_hor();
       }
@@ -3678,6 +3760,8 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     }
     if (peaks.diploid > 0) {
       repeat_count = 3.0f * peaks.diploid;
+      multicopy_lo = 1.5f * peaks.diploid;
+      multicopy_hi = 10.0f * peaks.diploid;
       if (param.hor_count == 0) {
         hor_count = 1150.0f * peaks.diploid;
       }
@@ -3729,6 +3813,10 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
                   " (1150x the diploid k-mer peak)" : " (default)");
     if (compute_restored_features_) {
       std::cerr << "; repeat windows: most k-mers with counts > " << repeat_count;
+    }
+    if (param.nohap_max_multicopy >= 0) {
+      std::cerr << "; multi-copy k-mers: counts in [" << multicopy_lo << ", "
+                << multicopy_hi << ")";
     }
     std::cerr << std::endl;
   }
@@ -3787,6 +3875,22 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     std::fwrite(g, 4, 2, cnn_dump);
   }
 
+  // per-structure memory at the stages below (correction only)
+  auto log_memory = [&](const char *stage) -> void {
+    if (!param.correction_overlaps) {
+      return;
+    }
+    std::uint64_t bits = unique_kmer_bits.capacity() * sizeof(unique_kmer_bits[0]);
+    for (const auto &it : unique_kmer_bits) {
+      bits += it.capacity() * sizeof(std::uint64_t);
+    }
+    LogMemoryBreakdown(stage, sequences, minimizer_engine,
+                       {internal_counter_.get(), internal_counter.get(),
+                        minimizer_counts.get()},
+                       bits);
+  };
+  log_memory("the start of sketching");
+
   timer.Start();
   std::cerr << "Starting sketching" << std::endl;
   {
@@ -3802,6 +3906,7 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   std::cerr << "[raven::Graph::Construct] sketched sequences "
             << std::fixed << timer.Stop() << "s"
             << std::endl;
+  log_memory("the end of sketching (counters not yet released)");
   if (cnn_dump) {
     if (std::fclose(cnn_dump) != 0) {
       std::cerr << "[raven::] error: cannot close --dump-cnn "
@@ -3863,6 +3968,7 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   if (param.correction_overlaps) {
     ReleaseFreedMemory("the index");
   }
+  log_memory("the end of the index");
 
   // ---- unique k-mer bits of every read, for the overlaps' Jaccard ----
   if (!param.store_kmer_ids) {
@@ -3893,6 +3999,7 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     std::cerr << "[raven::Graph::Construct] unique k-mer bits of every read "
               << std::fixed << timer.Stop() << "s" << std::endl;
   }
+  log_memory("the start of mapping");
 
   // ---- map every read against it ----
   {
@@ -3930,7 +4037,10 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
                     << static_cast<int>(c.classification_label) << '\t' << type << '\t'
                     << c.jaccard_index << '\t' << c.lhs_hap << '\t' << c.rhs_hap << '\t'
                     << c.diploid_jaccard_full_overlap << '\t' << c.q_hor << '\t'
-                    << c.t_hor << '\t' << NohapContainmentVote(c) << '\n';
+                    << c.t_hor << '\t'
+                    << (NohapContainmentVote(c) &&
+                        NohapMulticopyOk(type, c.lhs_id, c.rhs_id))
+                    << '\t' << NohapContainmentVote(c) << '\n';
               }
               StoreCorrectionCandidate(std::move(fwd), sequences);
               StoreCorrectionCandidate(ToCorrectionCandidate(std::move(reversed)), sequences);
@@ -3967,6 +4077,7 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
             << " k-mers), storing " << phase_ns[kMapStore] * s_per_ns
             << " (main thread); " << phase_overlaps << " overlaps"
             << std::endl;
+  log_memory("the end of mapping");
   std::vector<std::vector<std::uint64_t>>().swap(unique_kmer_bits);
 
 
@@ -4399,10 +4510,11 @@ std::uint32_t Graph_Constructor::ApplyContainmentPass1(
   SetCategory(ext_ovlp, overlapCategory::None);
 
   // with --nohap-containment, an overlap without haploid signal acts as a
-  // strong one here (its label is kept for everything else)
-  const bool strong =
-      ext_ovlp.classification_label == 1 || NohapContainmentVote(ext_ovlp);
-  if (!strong && ext_ovlp.classification_label != 2) {
+  // strong one here (its label is kept for everything else); with
+  // --nohap-max-multicopy, not when it would contain a mostly multi-copy read
+  const bool nohap = NohapContainmentVote(ext_ovlp);
+  if (ext_ovlp.classification_label != 1 && !nohap &&
+      ext_ovlp.classification_label != 2) {
     return -1;
   }
 
@@ -4414,6 +4526,12 @@ std::uint32_t Graph_Constructor::ApplyContainmentPass1(
       graph_,
       sequences[lhs_id]->inflated_len,
       sequences[rhs_id]->inflated_len);
+
+  const bool strong = ext_ovlp.classification_label == 1 ||
+                      (nohap && NohapMulticopyOk(type, lhs_id, rhs_id));
+  if (!strong && ext_ovlp.classification_label != 2) {
+    return -1;
+  }
 
   ext_ovlp.graph_overlap_type =
       static_cast<decltype(ext_ovlp.graph_overlap_type)>(type);

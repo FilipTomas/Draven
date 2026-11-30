@@ -11,10 +11,15 @@
 #include "option_manager.h"
 #include "biosoup/timer.hpp"
 #include "ram/kmer_counter.hpp"
+#include <initializer_list>
 #include "correction_candidate.h"
 #include "candidate_spill.h"
 #include "quality_spill.h"
 #include <numeric>
+
+namespace ram {
+class MinimizerEngine;
+}
 
 namespace overlap_selection {
 class RandomForest;
@@ -129,6 +134,15 @@ private:
   // left out with only weak candidates, and lists the latter in
   // untargeted_reads.tsv.
   void LogCorrectionTargets(const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences);
+  // Logs the heap bytes (by capacity) of the large structures next to the
+  // resident size, to see what makes up a memory peak. counters: k-mer
+  // counters alive at that point (null entries are skipped); unique_kmer_bits:
+  // bytes of the per-read unique k-mer bits.
+  void LogMemoryBreakdown(const char *stage,
+                          const std::vector<std::unique_ptr<biosoup::NucleicAcid>> &sequences,
+                          const ram::MinimizerEngine &engine,
+                          std::initializer_list<const ram::KmerCounter *> counters,
+                          std::uint64_t unique_kmer_bits) const;
   // Totals of SelectCorrectionOverlaps over the groups of piles it runs on.
   struct SelectionStats {
     std::uint64_t candidates = 0;
@@ -238,6 +252,14 @@ void ResolveContainedReads(std::vector<std::unique_ptr<biosoup::NucleicAcid>>& s
            !(o.lhs_hap > 0.0005 && o.rhs_hap > 0.0005) &&
            o.diploid_jaccard_full_overlap > nohap_containment_;
   }
+  // --nohap-max-multicopy (< 0: off)
+  float nohap_max_multicopy_ = -1.f;
+  // Whether a NohapContainmentVote overlap of this type (overlap_type_extended:
+  // 1 lhs contained, 2 rhs contained) may vote: its contained read's
+  // multi-copy fraction is at most --nohap-max-multicopy (other types, or
+  // the option off: always)
+  bool NohapMulticopyOk(std::uint32_t type, std::uint32_t lhs_id,
+                        std::uint32_t rhs_id) const;
   // Correction path: candidate overlaps per read, from mapping to selection
   std::vector<std::vector<correction_candidate>> correction_candidates_;
   // With --spill-dir, mapping writes the candidates here instead, and
