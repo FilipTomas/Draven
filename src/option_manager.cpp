@@ -41,6 +41,7 @@ enum program_opt {
   opt_nohap_max_multicopy,
   opt_left_align_gaps,
   opt_trim_alignment_ends,
+  opt_index_parts,
   opt_minimizers,
   opt_no_fuse,
   opt_internal_count,
@@ -146,6 +147,7 @@ static struct option options[] = {
     {"max-edit-rate", required_argument, nullptr, opt_max_edit_rate},
     {"early-reject", required_argument, nullptr, opt_early_reject},
     {"two-pass-index-above", required_argument, nullptr, opt_two_pass_index_above},
+    {"index-parts", required_argument, nullptr, opt_index_parts},
     {"spill-dir", required_argument, nullptr, opt_spill_dir},
     {"spill-groups", required_argument, nullptr, opt_spill_groups},
     {"fastk-counts", required_argument, nullptr, opt_fastk_counts},
@@ -380,6 +382,11 @@ void Help() {
             "      unrelated sequence costing more than the cap allows, given the\n"
             "      exact edits of the rest; overlaps it keeps align the same as\n"
             "      with 0, which aligns everything up to the cap\n"
+            "    --index-parts <int>\n"
+            "      default: 1\n"
+            "      with the two-pass index, hold the minimizer positions of\n"
+            "      this many ranges of reads one at a time and map every read\n"
+            "      against each: less memory, the same overlaps\n"
             "    --two-pass-index-above <float>\n"
             "      default: 4.29\n"
             "      above this many gigabases of reads, count the minimizers while\n"
@@ -571,6 +578,9 @@ int ProcessParameters(int argc, char **argv, Program_Parameters& param) {
         break;
       case opt_trim_alignment_ends:
         param.trim_alignment_ends = true;
+        break;
+      case opt_index_parts:
+        param.index_parts = std::max(1, std::atoi(optarg));
         break;
       case opt_minimizers:
         param.minimizers = true;

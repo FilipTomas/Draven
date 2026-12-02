@@ -37,6 +37,7 @@
 #include <ATen/Parallel.h>
 #include <torch/script.h>
 #include <atomic>
+#include <tuple>
 #include <mutex>
 #include <iostream>
 #include <numeric>
@@ -3004,6 +3005,10 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   // counted into minimizer_counts and freed.
   bool store_minimizers = false;
   std::unique_ptr<ram::KmerCounter> minimizer_counts;
+  // with --spill-dir, each read's count classes go to disk after sketching
+  bool spill_count_classes = false;
+  // minimizers counted after sketching: free each read's stored ones at once
+  bool free_sketch_minimizers = false;
 
   auto sketch_sequence = [&](std::uint32_t i) -> void {
     std::vector<std::uint64_t> ids;
@@ -3029,6 +3034,12 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     }
     if (minimizer_counts) {
       minimizer_engine.CountMinimizers(sequences[i], minimizer_counts.get());
+    }
+    if (free_sketch_minimizers) {
+      minimizer_engine.FreeReadStoreRange(sequences.begin() + i, sequences.begin() + i + 1);
+    }
+    if (spill_count_classes) {
+      minimizer_engine.SpillReadClasses(i);
     }
 
     if (!sketch.empty()) {
@@ -3561,7 +3572,17 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
         std::sort(ovlps.begin(), ovlps.end(),
             [&](const biosoup::Overlap &lhs,
                 const biosoup::Overlap &rhs) -> bool {
-              return overlap_length(lhs) > overlap_length(rhs);
+              const auto a = overlap_length(lhs), b = overlap_length(rhs);
+              if (a != b) {
+                return a > b;
+              }
+              // equal lengths: a fixed order, so the fragment kept per pair
+              // does not depend on what else the read mapped to (e.g. one
+              // part of --index-parts)
+              return std::tie(lhs.rhs_id, lhs.strand, lhs.lhs_begin, lhs.lhs_end,
+                              lhs.rhs_begin, lhs.rhs_end, lhs.score) <
+                     std::tie(rhs.rhs_id, rhs.strand, rhs.lhs_begin, rhs.lhs_end,
+                              rhs.rhs_begin, rhs.rhs_end, rhs.score);
             });
         no_dups_overlaps = remove_duplicates(ovlps);
       }
@@ -3959,24 +3980,45 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
     total_bases += it->inflated_len;
   }
   const bool two_pass = total_bases > param.two_pass_index_bases;
-  store_minimizers = use_fused_fastk;
-  if (store_minimizers) {
-    minimizer_engine.InitReadStore(sequences.size());
-  }
   // Correcting with the internal counter: sketching keeps each position's
   // count class, which is all minimizer selection needs from the counts, so
   // the counter (the largest table) is released after sketching and later
   // minimizing does no count lookups.
   const bool keep_count_classes =
       param.correction_overlaps && use_fused_fastk && param.internal_count;
+  // Sketching also minimizes each read and stores its minimizers (the fused
+  // sketch, which records the count classes). When the two-pass index counts
+  // them after sketching (count_minimizers_later below), each read's stored
+  // minimizers are freed right after its sketch: kept until then, every
+  // read's minimizers would be held at once.
+  store_minimizers = use_fused_fastk;
+  free_sketch_minimizers = two_pass && keep_count_classes;
+  if (store_minimizers) {
+    minimizer_engine.InitReadStore(sequences.size());
+  }
   if (keep_count_classes) {
     minimizer_engine.KeepCountClasses(sequences.size());
+    if (!param.spill_dir.empty()) {
+      // read back in order when minimizing, so they cost little time on disk
+      minimizer_engine.SpillCountClasses(param.spill_dir + "/draven_count_classes.bin");
+      spill_count_classes = true;
+      std::cerr << "[raven::] count classes spilled to " << param.spill_dir
+                << "/draven_count_classes.bin" << std::endl;
+    }
   }
-  if (two_pass) {
-    // bloom sized at ~4x the minimizer instances (~14 bits per distinct one)
+  // bloom sized at ~4x the minimizer instances (~14 bits per distinct one)
+  auto new_minimizer_counter = [&]() -> void {
     const std::uint64_t instances = 2 * total_bases / (param.window_len + 1);
     minimizer_counts = std::make_unique<ram::KmerCounter>(
         32, thread_pool_, /*min_count=*/2, /*bloom_capacity_hint=*/4 * instances);
+  };
+  // With the count classes kept, minimizing needs no k-mer counter, so the
+  // two-pass index's minimizers are counted in a pass of their own after the
+  // k-mer counter is released: the two counters are never in memory together
+  // (one more minimizing pass, the same counts).
+  const bool count_minimizers_later = two_pass && keep_count_classes;
+  if (two_pass && !count_minimizers_later) {
+    new_minimizer_counter();
   }
 
   // ---- sketch every read first: mapping computes features from the k-mer
@@ -4015,6 +4057,9 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
                         minimizer_counts.get()},
                        bits);
   };
+  if (param.correction_overlaps) {
+    ReleaseFreedMemory("loading");
+  }
   log_memory("the start of sketching");
 
   timer.Start();
@@ -4068,16 +4113,46 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   if (param.correction_overlaps) {
     ReleaseFreedMemory("sketching");
   }
+  if (count_minimizers_later) {
+    timer.Start();
+    new_minimizer_counter();
+    std::vector<std::future<void>> futures;
+    futures.reserve(sequences.size());
+    for (std::uint32_t k = 0; k < sequences.size(); ++k) {
+      futures.emplace_back(thread_pool_->Submit([&](std::uint32_t r) -> void {
+        minimizer_engine.CountMinimizers(sequences[r], minimizer_counts.get());
+      }, k));
+    }
+    for (const auto &it : futures) {
+      it.wait();
+    }
+    std::cerr << "[raven::Graph::Construct] counted the minimizers after sketching "
+              << std::fixed << timer.Stop() << "s" << std::endl;
+    log_memory("minimizer counting");
+  }
 
   // ---- build the minimizer index ----
+  // --index-parts: a split two-pass index (the table of counts over all
+  // reads, then one range of reads' positions at a time); a fractional
+  // --frequency needs every singleton before mapping, so it keeps one part
+  std::uint32_t index_parts = two_pass ? param.index_parts : 1;
+  if (index_parts > 1 && param.freq > 0 && param.freq < 1) {
+    std::cerr << "[raven::] --index-parts needs a --frequency of 0 or >= 1; "
+                 "using one part" << std::endl;
+    index_parts = 1;
+  }
   timer.Start();
   if (two_pass) {
     minimizer_counts->Finalize();
     std::cerr << "[raven::Graph::Construct] counted "
               << minimizer_counts->num_distinct()
               << " minimizers occurring more than once" << std::endl;
-    minimizer_engine.BuildIndexFromCounts(
-      *minimizer_counts, sequences.begin(), sequences.end());
+    if (index_parts > 1) {
+      minimizer_engine.BuildIndexTable(*minimizer_counts);
+    } else {
+      minimizer_engine.BuildIndexFromCounts(
+        *minimizer_counts, sequences.begin(), sequences.end());
+    }
     minimizer_counts.reset();
   } else if (store_minimizers) {
     minimizer_engine.BuildIndexFromStored(sequences.begin(), sequences.end());
@@ -4128,15 +4203,18 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
   log_memory("the start of mapping");
 
   // ---- map every read against it ----
-  {
+  // reads [0, q_end) against the index (a part's targets end at q_end, and
+  // Map keeps pairs with query id <= target id)
+  auto map_queries = [&](std::uint32_t q_end) -> void {
     std::vector<std::future<std::vector<extended_overlap>>> thread_futures;
 
     timer.Start();
-    for (std::uint32_t k = 0; k < sequences.size(); ++k) {
+    bytes = 0;
+    for (std::uint32_t k = 0; k < q_end; ++k) {
         thread_futures.emplace_back(thread_pool_->Submit(map_sequences, k));
 
         bytes += sequences[k]->inflated_len;
-        if (k != sequences.size() - 1 && bytes < (1U << 30)) {
+        if (k != q_end - 1 && bytes < (1U << 30)) {
           continue;
         }
         bytes = 0;
@@ -4184,12 +4262,50 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
         phase_ns[kMapStore] += store_ns;
         thread_futures.clear();
       std::cerr << "[raven::Graph::Construct] mapped sequences " << k + 1
-                << " / " << sequences.size() << " "
+                << " / " << q_end << " "
                 << std::fixed << timer.Stop() << "s"
                 << std::endl;
       timer.Start();
     }
     timer.Stop();
+  };
+  if (index_parts == 1) {
+    map_queries(sequences.size());
+  } else {
+    // ranges of about equal bases, in read order
+    std::uint64_t total = 0;
+    for (const auto &it : sequences) {
+      total += it->inflated_len;
+    }
+    std::vector<std::uint32_t> ends;
+    std::uint64_t acc = 0;
+    for (std::uint32_t k = 0; k < sequences.size(); ++k) {
+      acc += sequences[k]->inflated_len;
+      if (ends.size() + 1 < index_parts &&
+          acc * index_parts >= total * (ends.size() + 1)) {
+        ends.push_back(k + 1);
+      }
+    }
+    ends.push_back(sequences.size());
+    std::uint32_t begin = 0;
+    for (std::size_t p = 0; p < ends.size(); ++p) {
+      biosoup::Timer part_timer{};
+      part_timer.Start();
+      minimizer_engine.FillIndexPart(sequences.begin() + begin,
+                                     sequences.begin() + ends[p]);
+      std::cerr << "[raven::Graph::Construct] index part " << p + 1 << " / "
+                << ends.size() << ": reads " << begin << " - " << ends[p]
+                << " " << std::fixed << part_timer.Stop() << "s" << std::endl;
+      if (p == 0) {
+        log_memory("the first index part");
+      }
+      map_queries(ends[p]);
+      if (p + 1 == ends.size()) {
+        log_memory("the end of mapping (last index part)");
+      }
+      minimizer_engine.ClearIndexPart();
+      begin = ends[p];
+    }
   }
 
   const double s_per_ns = 1e-9;
@@ -4242,7 +4358,17 @@ void Graph_Constructor::MapSequencesFast(std::vector<std::unique_ptr<biosoup::Nu
       std::sort(ovlps.begin(), ovlps.end(),
                 [&](const biosoup::Overlap &lhs,
                     const biosoup::Overlap &rhs) -> bool {
-                  return overlap_length(lhs) > overlap_length(rhs);
+                  const auto a = overlap_length(lhs), b = overlap_length(rhs);
+              if (a != b) {
+                return a > b;
+              }
+              // equal lengths: a fixed order, so the fragment kept per pair
+              // does not depend on what else the read mapped to (e.g. one
+              // part of --index-parts)
+              return std::tie(lhs.rhs_id, lhs.strand, lhs.lhs_begin, lhs.lhs_end,
+                              lhs.rhs_begin, lhs.rhs_end, lhs.score) <
+                     std::tie(rhs.rhs_id, rhs.strand, rhs.lhs_begin, rhs.lhs_end,
+                              rhs.rhs_begin, rhs.rhs_end, rhs.score);
                 });
       
       if(ovlps.size() > minimizer_engine.hom_peak()*1.5){

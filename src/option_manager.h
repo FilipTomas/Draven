@@ -114,6 +114,9 @@ struct Program_Parameters {
   // above this many bases of reads the minimizer index is built in two
   // passes instead of keeping every read's minimizers (default 2^32)
   std::uint64_t two_pass_index_bases = 1ULL << 32;
+  // two-pass index: hold the origins of this many read ranges one at a time
+  // (less memory, same overlaps; every read is mapped against each part)
+  std::uint32_t index_parts = 1;
   // if set, correction candidates are written to files in this directory
   // during mapping and selected and aligned one group of reads at a time, and
   // (with internal_count) qualities wait there from parsing until sketching

@@ -6,6 +6,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 
 namespace overlap_selection {
 
@@ -272,8 +273,15 @@ std::vector<bool> SelectWindowTopK(
   std::vector<bool> selected(pile.size(), false);
   if (sub_selected) sub_selected->assign(pile.size(), false);
   if (window_size == 0 || top_k == 0) return selected;
+  // ties broken by the overlap, so the choice does not depend on the order
+  // the candidates arrived in (e.g. with --index-parts)
   auto by_probability = [&](std::size_t a, std::size_t b) {
-    return probabilities[a] > probabilities[b];
+    if (probabilities[a] != probabilities[b]) {
+      return probabilities[a] > probabilities[b];
+    }
+    const auto &x = pile[a].overlap, &y = pile[b].overlap;
+    return std::tie(x.rhs_id, x.strand, x.lhs_begin, x.rhs_begin, x.lhs_end, x.rhs_end) <
+           std::tie(y.rhs_id, y.strand, y.lhs_begin, y.rhs_begin, y.lhs_end, y.rhs_end);
   };
 
   const std::uint64_t n_windows =
